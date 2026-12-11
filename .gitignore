@@ -1,0 +1,42 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+build/
+dist/
+*.spec
+
+# Local user configuration (auto-created from config.example.json on first launch)
+config.json
+
+# Generated / extracted copyrighted game assets (built locally on user's PC)
+mods/*.pck
+mods/*.txt
+mods/*.log
+mods/backup_pre_bust/
+saves_backup/
+assets/fam_dealer/*.png
+assets/sfx/*.wav
+assets/sfx/*.ogg
+assets/transition.wav
+assets/fam_voice/*.wav
+assets/fam_voice/*.ogg
+assets/fam_voice/*.mp3
+
+# Local reverse-engineering dumps & logs
+reference/
+*.log
+*.bak
+blackout_trace.log
+blackout_result.txt
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

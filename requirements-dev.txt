@@ -1,0 +1,4 @@
+# Optional developer / reverse-engineering / testing dependencies
+-r requirements.txt
+pefile>=2023.2.7
+pytest>=8.0.0

@@ -1,0 +1,72 @@
+{
+  "project": "BlackoutRoulette",
+  "version": "0.0.1",
+  "language": "",
+  "games": {
+    "drunken_goddess_reflux": {
+      "launcher_exe": "auto",
+      "shipping_exe": "auto",
+      "process_name": "PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe",
+      "engine": "UE 5.8 (++UE5+Release-5.8-CL-58902052)",
+      "module_name": "Bacchus",
+      "steam_appid": 4150720,
+      "local_appdata_saved": "auto",
+      "usna_appdata": "auto",
+      "poll_interval_ms": 50,
+      "rescan_interval_ms": 1000,
+      "bust_confirm_ms": 200,
+      "trigger_delay_ms": 0,
+      "wait_for_black_screen": true,
+      "min_post_bust_delay_ms": 400,
+      "black_confirm_ms": 150,
+      "black_luma_threshold": 18,
+      "black_max_luma_threshold": 35,
+      "blackout_screen_timeout_ms": 4500,
+      "action_on_trigger": "suspend",
+      "suspend_on_crossover": true,
+      "backup_save_before_bust": true,
+      "save_backup_dir": "saves_backup"
+    },
+    "buckshot_roulette": {
+      "exe_path": "auto",
+      "process_name": "Buckshot Roulette.exe",
+      "engine": "Godot 4.1.1",
+      "game_version": "v2.2.0 hotfix 6",
+      "steam_appid": 2835570,
+      "user_data_dir": "auto",
+      "patched_pck_path": "mods\\buckshot_blackout.pck",
+      "player_name": "NICKNAME",
+      "start_batch": 0,
+      "single_round_roulette": false,
+      "fam_white_gloves": true,
+      "fam_lines": true,
+      "fam_voice_dir": "assets\\fam_voice",
+      "result_file": "mods\\blackout_result.txt",
+      "launch_args": [
+        "--fullscreen",
+        "--main-pack",
+        "mods\\buckshot_blackout.pck",
+        "--",
+        "--blackout-crossover"
+      ]
+    }
+  },
+  "transition": {
+    "overlay_color": "#000000",
+    "fade_in_ms": 250,
+    "hold_min_ms": 4200,
+    "fade_out_ms": 900,
+    "max_wait_second_game_ms": 15000,
+    "return_hold_ms": 900,
+    "return_fade_in_ms": 250,
+    "return_fade_out_ms": 800,
+    "max_wait_return_game_ms": 20000,
+    "loop_on_return": true,
+    "audio_file": "assets\\transition.wav",
+    "sfx_sources_dir": "assets\\sfx"
+  },
+  "tools": {
+    "python_launcher": "py",
+    "ffmpeg_exe": "auto"
+  }
+}
