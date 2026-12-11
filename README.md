@@ -64,4 +64,3 @@ py tools\env_check.py                  :: Diagnose detected paths and installed 
 - **Antivirus / Windows Defender warning:** The mod reads *Drunken Goddess Reflux* memory (`ReadProcessMemory`) and suspends/resumes its process (`NtSuspendProcess`). See [`SECURITY.md`](SECURITY.md) for details.
 - **Cannot read Game 1 memory:** If *Drunken Goddess Reflux* is running as Administrator, launch `BlackoutRoulette.bat` as Administrator too.
 - **Buckshot Roulette updated on Steam:** Click **Пересобрать патч** in the launcher (or run `py src\launcher.py --rebuild-pck`).
-- **Optional custom voice clips:** Drop `.wav` or `.mp3` clips into `assets\fam_voice\` (see `assets\fam_voice\README.txt`).
