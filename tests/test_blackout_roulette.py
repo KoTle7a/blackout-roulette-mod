@@ -990,12 +990,19 @@ class BlackoutRouletteTests(unittest.TestCase):
 
     def test_newest_pids_first_uses_process_start_time(self) -> None:
         starts = {11: 100, 22: 300, 33: 200}
-        with mock.patch.object(um, "linux_pid_start_time", side_effect=lambda pid: starts.get(pid, -1)):
+        with (
+            mock.patch.object(um, "IS_LINUX", True),
+            mock.patch.object(um, "linux_pid_start_time", side_effect=lambda pid: starts.get(pid, -1)),
+        ):
             self.assertEqual(um.newest_pids_first([11, 22, 33]), [22, 33, 11])
 
     def test_wine_path_conversion(self) -> None:
-        from platform_compat import to_wine_path
+        from platform_compat import IS_WINDOWS, game_visible_path, to_wine_path
 
+        self.assertEqual(game_visible_path("/tmp/blackout.pck", native=True), "/tmp/blackout.pck")
+        if IS_WINDOWS:
+            self.assertEqual(game_visible_path("mods/blackout.pck", native=False), "mods/blackout.pck")
+            self.skipTest("POSIX-specific Wine Z: path mapping")
         wine_path = to_wine_path("/home/user/game mods/blackout.pck")
         self.assertEqual(wine_path, "Z:\\home\\user\\game mods\\blackout.pck")
 
