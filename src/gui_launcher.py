@@ -34,7 +34,8 @@ ROOT_DIR = SRC_DIR.parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from path_resolver import resolve_runtime_paths
+from path_resolver import default_steam_common_dir, resolve_runtime_paths
+from platform_compat import IS_LINUX
 from ue5_memory import find_pids_by_name, resume_pids
 
 if hasattr(ctypes, "WinDLL"):
@@ -750,6 +751,7 @@ class BlackoutLauncherWindow(QMainWindow):
 
     def _log_startup_status(self) -> None:
         self._log(self.t("log_init"))
+        self._log(f"Platform: {'Linux (Steam/Proton)' if IS_LINUX else 'Windows'}")
         self._log(self.t("log_check"))
         ok1 = bool(self.ed_g1.text().strip()) and Path(self.ed_g1.text().strip()).is_file()
         ok2 = bool(self.ed_g2.text().strip()) and Path(self.ed_g2.text().strip()).is_file()
@@ -770,12 +772,12 @@ class BlackoutLauncherWindow(QMainWindow):
             self.ed_g1.setText(chosen)
 
     def _browse_game2(self) -> None:
-        start_dir = str(Path(self.ed_g2.text()).parent) if self.ed_g2.text() else r"C:\Program Files (x86)\Steam\steamapps\common"
+        start_dir = str(Path(self.ed_g2.text()).parent) if self.ed_g2.text() else str(default_steam_common_dir())
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             self.t("pick_g2"),
             start_dir,
-            "Executable (*.exe)",
+            "Executable (*.exe *.x86_64)",
         )
         if chosen:
             self.ed_g2.setText(chosen)

@@ -2,11 +2,19 @@
 
 import ctypes
 import ctypes.wintypes as wt
+import errno
+import os
 import re
+import signal
 import struct
+import sys
+import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+
+IS_WINDOWS = sys.platform.startswith("win")
+IS_LINUX = sys.platform.startswith("linux")
 
 PROCESS_VM_READ = 0x0010
 PROCESS_QUERY_INFORMATION = 0x0400
@@ -39,6 +47,24 @@ try:
     ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
 except Exception:
     ntdll = None
+
+
+def linux_ptrace_hint() -> str:
+    """Human-readable instructions for granting read access to Wine processes."""
+    scope = ""
+    try:
+        scope = Path("/proc/sys/kernel/yama/ptrace_scope").read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    scope_line = f"Current kernel.yama.ptrace_scope={scope}. " if scope else ""
+    return (
+        f"{scope_line}Linux does not allow reading another user's process memory by default. "
+        "For the current session run: sudo sysctl kernel.yama.ptrace_scope=0. "
+        "To make it permanent add 'kernel.yama.ptrace_scope = 0' to "
+        "/etc/sysctl.d/99-blackout-roulette.conf and run 'sudo sysctl --system'. "
+        "Only do this on a single-user machine you trust. Running the whole launcher as root "
+        "is not recommended."
+    )
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -148,9 +174,82 @@ DEFAULT_DRINKER_STATUS_OFFSETS: dict[str, int] = {
 }
 
 
+_WINE_LOADER_NAMES = frozenset(
+    {
+        "wine",
+        "wine64",
+        "wine-preloader",
+        "wine64-preloader",
+        "wine64-preloader.so",
+    }
+)
+
+
+def _linux_comm_matches(comm: str, target: str) -> bool:
+    """Match a kernel ``comm`` value against a possibly longer executable name."""
+    if not comm:
+        return False
+    if comm == target:
+        return True
+    # Linux truncates comm to 15 characters (TASK_COMM_LEN - 1).
+    return len(comm) == 15 and target.startswith(comm)
+
+
+def _linux_find_pids_by_name(exe_name: str) -> list[int]:
+    """Return PIDs of the actual target process (native binary or Wine-hosted game).
+
+    A plain cmdline substring check is not safe here: Proton wrapper scripts and
+    ``steam.exe`` relay processes also carry the game path in their arguments.
+    Wine sets ``comm`` from the Windows image name, and the PE image itself is
+    mapped at file offset 0 inside the real game process, so those two signals
+    are used instead.
+    """
+    target = exe_name.lower()
+    if not target:
+        return []
+    pids: list[int] = []
+    own_pid = os.getpid()
+    proc_root = Path("/proc")
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == own_pid:
+            continue
+        try:
+            exe_base = Path(os.readlink(entry / "exe")).name.lower()
+        except OSError:
+            continue
+
+        matched = exe_base == target
+        if not matched:
+            try:
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+            except OSError:
+                comm = ""
+            matched = _linux_comm_matches(comm, target)
+
+        if not matched and (exe_base in _WINE_LOADER_NAMES or "preloader" in exe_base):
+            try:
+                maps_text = (entry / "maps").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                maps_text = ""
+            matched = parse_linux_maps_module_base(maps_text, target) is not None
+
+        if matched:
+            pids.append(pid)
+    return pids
+
+
 def find_pids_by_name(exe_name: str) -> list[int]:
     """Return PIDs matching exe_name (case-insensitive)."""
     if kernel32 is None:
+        if IS_LINUX:
+            return _linux_find_pids_by_name(exe_name)
         return []
     snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snap == INVALID_HANDLE_VALUE:
@@ -171,10 +270,92 @@ def find_pids_by_name(exe_name: str) -> list[int]:
     return pids
 
 
+def parse_linux_maps_path_for_base(maps_text: str, base: int) -> Path | None:
+    """Return the file mapped at ``base`` with offset 0, or None."""
+    for line in maps_text.splitlines():
+        parts = line.split(maxsplit=5)
+        if len(parts) < 6:
+            continue
+        try:
+            start = int(parts[0].split("-", 1)[0], 16)
+            offset = int(parts[2], 16)
+        except (ValueError, IndexError):
+            continue
+        if start != base or offset != 0:
+            continue
+        path = parts[5].strip()
+        if path.endswith(" (deleted)"):
+            path = path[: -len(" (deleted)")]
+        if path.startswith("/"):
+            return Path(path)
+    return None
+
+
+def parse_linux_maps_module_base(maps_text: str, module_name: str) -> int | None:
+    """Return the image base of a module from /proc/<pid>/maps text, or None.
+
+    Wine may map the same PE file at several places (a relay process can map the
+    headers as data), so a plain "first offset 0" rule is not reliable. A real
+    Win64 image has an executable section mapping at ``base + 0x1000``; a relay
+    that only parsed the headers does not. Pick the offset-0 mapping with that
+    continuation, preferring the most contiguous file-backed mappings.
+    """
+    target = module_name.lower()
+    all_entries: list[tuple[int, int, str, int]] = []  # (start, end, perms, offset)
+    module_entries: list[tuple[int, int, int]] = []  # (start, end, offset)
+    for line in maps_text.splitlines():
+        parts = line.split(maxsplit=5)
+        if len(parts) < 5:
+            continue
+        try:
+            start_s, end_s = parts[0].split("-", 1)
+            start = int(start_s, 16)
+            end = int(end_s, 16)
+            offset = int(parts[2], 16)
+        except (ValueError, IndexError):
+            continue
+        perms = parts[1]
+        all_entries.append((start, end, perms, offset))
+        if len(parts) < 6:
+            continue
+        path = parts[5].strip()
+        if path.endswith(" (deleted)"):
+            path = path[: -len(" (deleted)")]
+        basename = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if basename == target:
+            module_entries.append((start, end, offset))
+
+    candidates = [entry for entry in module_entries if entry[2] == 0]
+    if target.endswith(".exe"):
+        candidates = [
+            entry
+            for entry in candidates
+            if any(start <= entry[0] + 0x1000 < end and "x" in perms for start, end, perms, _off in all_entries)
+        ]
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0][0]
+
+    def _score(entry: tuple[int, int, int]) -> tuple[int, int]:
+        base = entry[0]
+        contiguous = sum(1 for start, _end, offset in module_entries if start == base + offset)
+        return (contiguous, base)
+
+    return max(candidates, key=_score)[0]
+
+
 def get_module_base_with_error(pid: int, module_name: str) -> tuple[int | None, int]:
-    """Return (base_address, win32_error) for module_name inside pid."""
+    """Return (base_address, error_code) for module_name inside pid."""
     if kernel32 is None:
-        return None, 0
+        if not IS_LINUX:
+            return None, 0
+        try:
+            maps_text = Path(f"/proc/{pid}/maps").read_text(encoding="utf-8", errors="ignore")
+        except OSError as exc:
+            return None, exc.errno or errno.ENOENT
+        base = parse_linux_maps_module_base(maps_text, module_name)
+        return (base, 0) if base else (None, errno.ENOENT)
     snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
     if snap == INVALID_HANDLE_VALUE:
         return None, ctypes.get_last_error()
@@ -301,9 +482,34 @@ def discover_ue5_rvas_from_exe(exe_path: Path) -> tuple[list[int], list[int]]:
     return discover_ue5_rvas_from_pe_bytes(exe_path.read_bytes())
 
 
+def _linux_signal_pids(pids: list[int], sig: int) -> list[int]:
+    sent: list[int] = []
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+            sent.append(pid)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            continue
+    return sent
+
+
 def terminate_pids(pids: list[int]) -> None:
-    """Terminate processes cleanly via TerminateProcess."""
+    """Terminate processes cleanly (TerminateProcess on Windows, SIGTERM/SIGKILL on Linux)."""
     if kernel32 is None:
+        if not IS_LINUX:
+            return
+        targets = list(dict.fromkeys(p for p in pids if p > 0))
+        _linux_signal_pids(targets, signal.SIGTERM)
+        deadline = time.monotonic() + 2.0
+        remaining = list(targets)
+        while remaining and time.monotonic() < deadline:
+            remaining = [p for p in remaining if _linux_pid_alive(p)]
+            if remaining:
+                time.sleep(0.05)
+        if remaining:
+            _linux_signal_pids(remaining, signal.SIGKILL)
         return
     for pid in pids:
         h = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
@@ -314,9 +520,51 @@ def terminate_pids(pids: list[int]) -> None:
                 kernel32.CloseHandle(h)
 
 
+def _linux_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def linux_pid_start_time(pid: int) -> int:
+    """Return the kernel start time of pid (clock ticks since boot) or -1."""
+    if not IS_LINUX:
+        return -1
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return -1
+    # Field 2 (comm) may contain spaces and parentheses; split after the last ')'.
+    rparen = stat.rfind(")")
+    if rparen < 0:
+        return -1
+    fields = stat[rparen + 2 :].split()
+    if len(fields) < 20:
+        return -1
+    try:
+        return int(fields[19])  # starttime is field 22 overall (fields[19] here)
+    except ValueError:
+        return -1
+
+
+def newest_pids_first(pids: list[int]) -> list[int]:
+    """Order PIDs newest-first on Linux so a stale game instance is never preferred."""
+    if not IS_LINUX or len(pids) < 2:
+        return list(pids)
+    return sorted(pids, key=linux_pid_start_time, reverse=True)
+
+
 def suspend_pids(pids: list[int]) -> list[int]:
-    """Freeze all threads of each target process via ntdll.NtSuspendProcess (0% CPU)."""
-    if kernel32 is None or ntdll is None:
+    """Freeze each target process (NtSuspendProcess on Windows, SIGSTOP on Linux)."""
+    if kernel32 is None:
+        if not IS_LINUX:
+            return []
+        return _linux_signal_pids(list(dict.fromkeys(pids)), signal.SIGSTOP)
+    if ntdll is None:
         return []
     suspended: list[int] = []
     for pid in pids:
@@ -331,8 +579,12 @@ def suspend_pids(pids: list[int]) -> list[int]:
 
 
 def resume_pids(pids: list[int]) -> list[int]:
-    """Thaw previously suspended processes via ntdll.NtResumeProcess."""
-    if kernel32 is None or ntdll is None:
+    """Thaw previously suspended processes (NtResumeProcess on Windows, SIGCONT on Linux)."""
+    if kernel32 is None:
+        if not IS_LINUX:
+            return []
+        return _linux_signal_pids(list(dict.fromkeys(pids)), signal.SIGCONT)
+    if ntdll is None:
         return []
     resumed: list[int] = []
     for pid in pids:
@@ -367,13 +619,26 @@ class UE5ProcessReader:
     """Read live UObjects, FNames, and Bacchus gameplay state from PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe."""
 
     def __init__(self, pid: int, module_base: int) -> None:
-        if kernel32 is None:
-            raise OSError("kernel32 is only available on Windows")
         self.pid = pid
         self.base = module_base
-        self.handle = kernel32.OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, False, pid)
-        if not self.handle:
-            raise OSError(f"OpenProcess failed for pid={pid}: err={ctypes.get_last_error()}")
+        self._linux_fd: int | None = None
+        if kernel32 is None:
+            if not IS_LINUX:
+                raise OSError("Process memory reading is only supported on Windows and Linux")
+            mem_path = f"/proc/{pid}/mem"
+            try:
+                self._linux_fd = os.open(mem_path, os.O_RDONLY)
+            except PermissionError as exc:
+                raise PermissionError(
+                    f"Access denied opening {mem_path}. {linux_ptrace_hint()}"
+                ) from exc
+            except OSError as exc:
+                raise OSError(f"Could not open {mem_path}: {exc}") from exc
+            self.handle = self._linux_fd
+        else:
+            self.handle = kernel32.OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, False, pid)
+            if not self.handle:
+                raise OSError(f"OpenProcess failed for pid={pid}: err={ctypes.get_last_error()}")
         self.superstruct_offset: int = DEFAULT_USTRUCT_SUPERSTRUCT_OFFSET
         self.rva_guobject_array: int = RVA_GUOBJECTARRAY_OBJECTS
         self.rva_fname_pool: int = RVA_FNAMEPOOL
@@ -389,8 +654,22 @@ class UE5ProcessReader:
         self._subclass_cache: dict[tuple[int, int], bool] = {}
 
     def get_image_path(self) -> Path | None:
-        """Return executable path on disk for the attached process, or None if unavailable."""
-        if kernel32 is None or not self.handle or not hasattr(kernel32, "QueryFullProcessImageNameW"):
+        """Return the executable/module path on disk for the attached process, or None if unavailable."""
+        if kernel32 is None:
+            if not IS_LINUX:
+                return None
+            try:
+                maps_text = Path(f"/proc/{self.pid}/maps").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                maps_text = ""
+            mapped = parse_linux_maps_path_for_base(maps_text, self.base)
+            if mapped is not None and mapped.is_file():
+                return mapped
+            try:
+                return Path(os.readlink(f"/proc/{self.pid}/exe"))
+            except OSError:
+                return None
+        if not self.handle or not hasattr(kernel32, "QueryFullProcessImageNameW"):
             return None
         buf = ctypes.create_unicode_buffer(1024)
         size = wt.DWORD(len(buf))
@@ -470,11 +749,30 @@ class UE5ProcessReader:
         return self.rva_guobject_array, self.rva_fname_pool
 
     def close(self) -> None:
+        if kernel32 is None:
+            if self._linux_fd is not None:
+                try:
+                    os.close(self._linux_fd)
+                except OSError:
+                    pass
+                self._linux_fd = None
+                self.handle = None
+            return
         if self.handle:
             kernel32.CloseHandle(self.handle)
             self.handle = None
 
     def read_bytes(self, addr: int, size: int) -> bytes:
+        if kernel32 is None:
+            if self._linux_fd is None:
+                raise OSError("Process memory handle is closed")
+            try:
+                data = os.pread(self._linux_fd, size, addr)
+            except OSError as exc:
+                raise OSError(f"pread failed at {addr:#x} size={size}: {exc}") from exc
+            if len(data) != size:
+                raise OSError(f"pread short read at {addr:#x}: got {len(data)} of {size} bytes")
+            return data
         buf = (ctypes.c_char * size)()
         read = ctypes.c_size_t(0)
         ok = kernel32.ReadProcessMemory(self.handle, ctypes.c_void_p(addr), buf, size, ctypes.byref(read))

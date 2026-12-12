@@ -911,8 +911,12 @@ class BlackoutRouletteTests(unittest.TestCase):
             with self.assertRaises(PermissionError) as ctx:
                 ul.wait_for_player_blackout("FakeGame.exe", startup_timeout_s=60.0, log=lambda _: None)
 
-        self.assertIn("WinError 5", str(ctx.exception))
-        self.assertIn("Administrator", str(ctx.exception))
+        self.assertIn("Access denied", str(ctx.exception))
+        if sys.platform.startswith("win"):
+            self.assertIn("WinError 5", str(ctx.exception))
+            self.assertIn("Administrator", str(ctx.exception))
+        else:
+            self.assertIn("ptrace", str(ctx.exception))
         self.assertLess(now_box[0] - 100.0, 5.0)
 
     def test_path_resolver_discovers_pukey_goddess_shot_variant(self) -> None:
@@ -928,9 +932,141 @@ class BlackoutRouletteTests(unittest.TestCase):
             boot_exe.write_bytes(b"MZ")
             ship_exe.write_bytes(b"MZ")
 
-            found_boot, found_ship = pr.find_drunken_goddess_paths(fake_root)
+            with mock.patch.object(pr, "get_steam_library_dirs", return_value=[]):
+                found_boot, found_ship = pr.find_drunken_goddess_paths(fake_root)
             self.assertEqual(found_boot, boot_exe)
             self.assertEqual(found_ship, ship_exe)
+
+    def test_linux_maps_module_base_parser(self) -> None:
+        maps = (
+            "7f00-7f01 r--p 00000000 08:01 42 /games/Other.exe\n"
+            "100200000-100201000 rw-p 00000000 08:01 43 "
+            "/games/PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe\n"
+            "140000000-140001000 r--p 00000000 08:01 43 "
+            "/games/PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe\n"
+            "140001000-140002000 r-xp 00001000 08:01 43 "
+            "/games/PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe\n"
+        )
+        self.assertEqual(
+            um.parse_linux_maps_module_base(maps, "pukey_goddess_shot_trick-win64-shipping.exe"),
+            0x140000000,
+        )
+        self.assertIsNone(um.parse_linux_maps_module_base(maps, "missing.dll"))
+
+    def test_linux_maps_ignores_nonzero_offset_mappings(self) -> None:
+        maps = (
+            "100200000-100201000 rw-p 00001000 08:01 43 /games/Game.exe\n"
+            "100300000-100301000 rw-p 00002000 08:01 43 /games/Game.exe\n"
+        )
+        self.assertIsNone(um.parse_linux_maps_module_base(maps, "Game.exe"))
+
+    def test_linux_maps_rejects_header_only_relay_mapping(self) -> None:
+        maps = (
+            "100200000-100201000 r--p 00000000 08:01 43 /games/Game.exe\n"
+            "100201000-100300000 rw-p 00000000 00:00 0\n"
+        )
+        self.assertIsNone(um.parse_linux_maps_module_base(maps, "Game.exe"))
+        maps_with_text = maps.replace(
+            "100201000-100300000 rw-p 00000000 00:00 0",
+            "100201000-100300000 r-xp 00000000 00:00 0",
+        )
+        self.assertEqual(um.parse_linux_maps_module_base(maps_with_text, "Game.exe"), 0x100200000)
+
+    def test_linux_maps_path_for_image_base(self) -> None:
+        maps = (
+            "10000000-10001000 rw-p 00000000 08:01 43 /games/Other.exe\n"
+            "140000000-140001000 r--p 00000000 08:01 43 /games/Game.exe\n"
+            "140001000-140002000 r-xp 00001000 08:01 43 /games/Game.exe\n"
+        )
+        self.assertEqual(um.parse_linux_maps_path_for_base(maps, 0x140000000), Path("/games/Game.exe"))
+        self.assertEqual(um.parse_linux_maps_path_for_base(maps, 0x10000000), Path("/games/Other.exe"))
+        self.assertIsNone(um.parse_linux_maps_path_for_base(maps, 0x20000000))
+
+    def test_linux_comm_truncation_matching(self) -> None:
+        self.assertTrue(um._linux_comm_matches("pukey_goddess_s", "pukey_goddess_shot_trick-win64-shipping.exe"))
+        self.assertTrue(um._linux_comm_matches("buckshot roulet", "buckshot roulette.x86_64"))
+        self.assertFalse(um._linux_comm_matches("steam.exe", "buckshot roulette.x86_64"))
+        self.assertFalse(um._linux_comm_matches("python3", "buckshot roulette.x86_64"))
+
+    def test_newest_pids_first_uses_process_start_time(self) -> None:
+        starts = {11: 100, 22: 300, 33: 200}
+        with mock.patch.object(um, "linux_pid_start_time", side_effect=lambda pid: starts.get(pid, -1)):
+            self.assertEqual(um.newest_pids_first([11, 22, 33]), [22, 33, 11])
+
+    def test_wine_path_conversion(self) -> None:
+        from platform_compat import to_wine_path
+
+        wine_path = to_wine_path("/home/user/game mods/blackout.pck")
+        self.assertEqual(wine_path, "Z:\\home\\user\\game mods\\blackout.pck")
+
+    def test_linux_window_title_lookup_uses_xdotool(self) -> None:
+        import platform_compat as pc
+
+        with (
+            mock.patch.object(pc, "IS_LINUX", True),
+            mock.patch.object(pc, "_xdotool_available", return_value=True),
+            mock.patch.object(pc, "_wmctrl_available", return_value=False),
+            mock.patch.object(pc, "_run_quiet", return_value="52428802\n") as run,
+        ):
+            self.assertEqual(pc.find_visible_window_by_title("Buckshot"), 52428802)
+        run.assert_called_once_with(["xdotool", "search", "--name", "Buckshot"])
+
+    def test_find_target_window_falls_back_to_title_lookup(self) -> None:
+        import overlay as ov
+
+        with (
+            mock.patch.object(ov, "find_visible_window_for_pid", return_value=None),
+            mock.patch.object(ov, "find_visible_window_by_title", return_value=424242) as by_title,
+        ):
+            self.assertEqual(ov.find_target_window([11, 22], "Buckshot"), 424242)
+            self.assertIsNone(ov.find_target_window([], ""))
+        by_title.assert_called_once_with("Buckshot", ignore_minimized=False)
+
+    def test_find_target_window_prefers_pid_match(self) -> None:
+        import overlay as ov
+
+        with (
+            mock.patch.object(ov, "find_visible_window_for_pid", return_value=777),
+            mock.patch.object(ov, "find_visible_window_by_title", return_value=424242) as by_title,
+        ):
+            self.assertEqual(ov.find_target_window([11], "Buckshot"), 777)
+        by_title.assert_not_called()
+
+    def test_config_normalizes_windows_relative_paths_on_posix(self) -> None:
+        import path_resolver as pr
+
+        if pr.IS_WINDOWS:
+            self.skipTest("POSIX-specific path normalization")
+        cfg = json.loads((ROOT_DIR / "config.example.json").read_text(encoding="utf-8"))
+        cfg["games"]["buckshot_roulette"]["patched_pck_path"] = "mods\\buckshot_blackout.pck"
+        cfg["transition"]["audio_file"] = "assets\\transition.wav"
+        with (
+            mock.patch.object(pr, "get_steam_library_dirs", return_value=[]),
+            mock.patch.object(pr, "find_drunken_goddess_paths", return_value=(None, None)),
+            mock.patch.object(pr, "find_buckshot_exe", return_value=None),
+            mock.patch.object(pr, "find_proton_path", return_value=None),
+            mock.patch.object(pr, "find_ffmpeg_exe", return_value=None),
+        ):
+            resolved = pr.resolve_runtime_paths(cfg, ROOT_DIR)
+        self.assertEqual(resolved["games"]["buckshot_roulette"]["patched_pck_path"], "mods/buckshot_blackout.pck")
+        self.assertEqual(resolved["transition"]["audio_file"], "assets/transition.wav")
+
+    def test_find_buckshot_exe_prefers_platform_build(self) -> None:
+        import path_resolver as pr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp)
+            base = lib / "steamapps" / "common" / "Buckshot Roulette"
+            (base / "Buckshot Roulette_windows").mkdir(parents=True)
+            (base / "Buckshot Roulette_linux").mkdir(parents=True)
+            win_exe = base / "Buckshot Roulette_windows" / "Buckshot Roulette.exe"
+            linux_exe = base / "Buckshot Roulette_linux" / "Buckshot Roulette.x86_64"
+            win_exe.write_bytes(b"MZ")
+            linux_exe.write_bytes(b"\x7fELF")
+            with mock.patch.object(pr, "get_steam_library_dirs", return_value=[lib]):
+                found = pr.find_buckshot_exe()
+            expected = win_exe if pr.IS_WINDOWS else linux_exe
+            self.assertEqual(found, expected)
 
 
 if __name__ == "__main__":

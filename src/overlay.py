@@ -1,7 +1,7 @@
 """Fullscreen TopMost black transition overlay with fade-in, audio playback, and fade-out."""
 
-import ctypes
-import ctypes.wintypes as wt
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Callable
 
@@ -10,41 +10,21 @@ try:
 except ImportError:
     winsound = None  # type: ignore[assignment]
 
-from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QTimer, Qt, QUrl
+from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QRect, QTimer, Qt, QUrl
 from PyQt6.QtGui import QColor, QGuiApplication, QPalette
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtWidgets import QApplication, QWidget
 
-if hasattr(ctypes, "WinDLL"):
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    if hasattr(user32, "SetProcessDpiAwarenessContext"):
-        try:
-            user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
-            user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
-            user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-        except Exception:
-            pass
-else:
-    user32 = None  # type: ignore[assignment]
-
-WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM) if hasattr(ctypes, "WINFUNCTYPE") else None
-if user32 is not None:
-    user32.EnumWindows.argtypes = [WNDENUMPROC, wt.LPARAM]
-    user32.EnumWindows.restype = wt.BOOL
-    user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
-    user32.GetWindowThreadProcessId.restype = wt.DWORD
-    user32.IsWindowVisible.argtypes = [wt.HWND]
-    user32.IsWindowVisible.restype = wt.BOOL
-    user32.IsIconic.argtypes = [wt.HWND]
-    user32.IsIconic.restype = wt.BOOL
-    user32.GetWindowTextLengthW.argtypes = [wt.HWND]
-    user32.GetWindowTextLengthW.restype = ctypes.c_int
-    user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
-    user32.GetWindowTextW.restype = ctypes.c_int
-    user32.SetForegroundWindow.argtypes = [wt.HWND]
-    user32.SetForegroundWindow.restype = wt.BOOL
-    user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
-    user32.ShowWindow.restype = wt.BOOL
+from platform_compat import (
+    IS_LINUX,
+    find_visible_window_by_title,
+    find_visible_window_for_pid as _find_visible_window_for_pid,
+    minimize_windows_for_pids as _minimize_windows_for_pids,
+    process_alive,
+    restore_and_focus_window,
+    restore_window_for_pids as _restore_window_for_pids,
+    window_tools_available,
+)
 
 
 def find_visible_window_for_pid(
@@ -52,52 +32,53 @@ def find_visible_window_for_pid(
     title_substring: str = "",
     ignore_minimized: bool = False,
 ) -> int | None:
-    """Return an HWND belonging to pid that is visible (and optionally matches title / non-minimized)."""
-    matched_hwnd: list[int] = []
-
-    @WNDENUMPROC
-    def _cb(hwnd: int, _lparam: int) -> bool:
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        if ignore_minimized and user32.IsIconic(hwnd):
-            return True
-        win_pid = wt.DWORD(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
-        if win_pid.value != pid:
-            return True
-        if title_substring:
-            n = user32.GetWindowTextLengthW(hwnd)
-            if n <= 0:
-                return True
-            buf = ctypes.create_unicode_buffer(n + 1)
-            user32.GetWindowTextW(hwnd, buf, n + 1)
-            if title_substring.lower() not in buf.value.lower():
-                return True
-        matched_hwnd.append(hwnd)
-        return False
-
-    user32.EnumWindows(_cb, 0)
-    return matched_hwnd[0] if matched_hwnd else None
+    """Return a window handle belonging to pid that is visible (optionally title-matching)."""
+    return _find_visible_window_for_pid(pid, title_substring, ignore_minimized)
 
 
 def minimize_windows_for_pids(pids: list[int]) -> None:
-    """Minimize visible windows belonging to the given PIDs (call before NtSuspendProcess)."""
-    for pid in pids:
-        hwnd = find_visible_window_for_pid(pid, ignore_minimized=True)
-        if hwnd:
-            user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+    """Minimize visible windows belonging to the given PIDs (call before suspending)."""
+    _minimize_windows_for_pids(pids)
 
 
 def restore_window_for_pids(pids: list[int], title_substring: str = "") -> int | None:
     """Restore and focus the first window matching the given PIDs."""
+    return _restore_window_for_pids(pids, title_substring)
+
+
+def find_target_window(
+    pids: list[int],
+    title_substring: str = "",
+    require_non_minimized: bool = False,
+) -> int | None:
+    """Find the handoff window by PID, then by title when it is not up yet."""
     for pid in pids:
-        hwnd = find_visible_window_for_pid(pid, title_substring=title_substring) or find_visible_window_for_pid(pid)
+        hwnd = find_visible_window_for_pid(
+            pid, title_substring, ignore_minimized=require_non_minimized
+        ) or find_visible_window_for_pid(pid, ignore_minimized=require_non_minimized)
         if hwnd:
-            if user32.IsIconic(hwnd):
-                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            user32.SetForegroundWindow(hwnd)
             return hwnd
+    if title_substring:
+        return find_visible_window_by_title(title_substring, ignore_minimized=require_non_minimized)
     return None
+
+
+def _play_with_system_player(audio_path: Path) -> bool:
+    """Fallback audio playback on Linux when QtMultimedia is unavailable."""
+    for player in ("paplay", "pw-play", "aplay"):
+        exe = shutil.which(player)
+        if not exe:
+            continue
+        try:
+            subprocess.Popen(
+                [exe, str(audio_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except OSError:
+            continue
+    return False
 
 
 class BlackoutOverlayWindow(QWidget):
@@ -118,10 +99,13 @@ class BlackoutOverlayWindow(QWidget):
         self.setAutoFillBackground(True)
         self.setCursor(Qt.CursorShape.BlankCursor)
 
-        # Cover entire virtual geometry across monitors
-        screen = QGuiApplication.primaryScreen()
-        if screen is not None:
-            self.setGeometry(screen.virtualGeometry())
+        # Cover the whole virtual desktop across all monitors
+        screens = QGuiApplication.screens()
+        if screens:
+            geometry = QRect(screens[0].geometry())
+            for screen in screens[1:]:
+                geometry = geometry.united(screen.geometry())
+            self.setGeometry(geometry)
         else:
             self.setGeometry(0, 0, 1920, 1080)
 
@@ -148,7 +132,8 @@ class BlackoutOverlayWindow(QWidget):
             self._player.setSource(QUrl.fromLocalFile(str(audio_path.resolve())))
             self._player.play()
         except Exception:
-            pass
+            if IS_LINUX:
+                _play_with_system_player(audio_path)
 
     def fade_to(self, target_opacity: float, duration_ms: int, on_finished: Callable[[], None] | None = None) -> None:
         if duration_ms <= 0:
@@ -202,13 +187,9 @@ def run_transition_overlay(
                 pids_to_check.append(dyn_pid)
         if state["target_pid"] and state["target_pid"] not in pids_to_check:
             pids_to_check.append(state["target_pid"])
-        for pid in pids_to_check:
-            hwnd = find_visible_window_for_pid(
-                pid, target_window_title, ignore_minimized=require_non_minimized
-            ) or find_visible_window_for_pid(pid, ignore_minimized=require_non_minimized)
-            if hwnd:
-                return hwnd
-        return None
+        return find_target_window(
+            pids_to_check, target_window_title, require_non_minimized=require_non_minimized
+        )
 
     def maybe_begin_fade_out() -> None:
         if state["fading_out"]:
@@ -221,10 +202,8 @@ def run_transition_overlay(
             hwnd = find_visible_window_for_pid(state["target_pid"], target_window_title) or find_visible_window_for_pid(
                 state["target_pid"]
             )
-        if hwnd:
-            if user32.IsIconic(hwnd):
-                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            user32.SetForegroundWindow(hwnd)
+        restore_and_focus_window(hwnd)
+
         def _finish_fade() -> None:
             overlay.hide()
             overlay.close()
@@ -242,6 +221,14 @@ def run_transition_overlay(
             if _resolve_target_hwnd():
                 if ready_check is None or ready_check():
                     state["window_ready"] = True
+            elif (
+                IS_LINUX
+                and not window_tools_available()
+                and state["target_pid"]
+                and process_alive(state["target_pid"])
+            ):
+                # Wayland without xdotool/wmctrl: assume the process is on screen.
+                state["window_ready"] = True
         if state["elapsed_wait_ms"] >= max_wait_ms:
             state["window_ready"] = True
         if state["window_ready"] and state["min_hold_done"]:

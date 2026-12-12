@@ -1,7 +1,7 @@
 # Blackout Roulette
 
 ![Version](https://img.shields.io/badge/version-0.0.2-crimson)
-![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20(Proton)-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -13,9 +13,10 @@ Pass out from drinking in *Drunken Goddess Reflux* → wake up at the table in *
 
 ## Features / Возможности
 
-- **User-friendly GUI Launcher:** double-click `BlackoutRoulette.bat` to auto-detect both games, customize your table name and match mode, and start playing.
+- **User-friendly GUI Launcher:** double-click `BlackoutRoulette.bat` on Windows or run `./BlackoutRoulette.sh` on Linux to auto-detect both games, customize your table name and match mode, and start playing.
+- **Cross-platform orchestration:** Windows runs both games natively; Linux runs *Drunken Goddess Reflux* through **Proton** and uses the **native Linux build** of *Buckshot Roulette* when available.
 - **Non-invasive UE5 memory listener:** detects player blackout (`bBusted` / alcohol overflow) without modifying *Drunken Goddess Reflux* binaries, suppresses draws/false triggers, and waits for the natural black-screen fade.
-- **Zero-flicker crossover & return:** freezes *Drunken Goddess Reflux* (`NtSuspendProcess`), covers the screen with a DPI-aware fullscreen black overlay + defibrillator audio, and returns seamlessly without flashing the desktop.
+- **Zero-flicker crossover & return:** freezes *Drunken Goddess Reflux* (`NtSuspendProcess` on Windows, `SIGSTOP` on Linux), covers the screen with a DPI-aware fullscreen black overlay + defibrillator audio, and returns seamlessly without flashing the desktop.
 - **Famm (Femme Soule) replaces the Dealer:**
   - 9 reactive animated states (`idle`, `greet`, `aim`, `drink`, `smug`, `hurt`, `nervous`, `cuffed`, `defeat`).
   - White gloves on 3D hands (items and shells keep original textures).
@@ -29,27 +30,63 @@ Pass out from drinking in *Drunken Goddess Reflux* → wake up at the table in *
 
 - **Drunken Goddess Reflux (`PUKEY GODDESS SHOT TRICK`):** UE 5.8 (`++UE5+Release-5.8-CL-58902052`, Steam AppID `4150720`)
 - **Buckshot Roulette:** `v2.2.0 hotfix 6` (Godot 4.1.1, Steam AppID `2835570`)
+- **Linux:** Steam client + Proton 11.0, native `Buckshot Roulette.x86_64` build (tested on Wayland/XWayland)
 
 ## Requirements / Требования
 
+### Windows
 - **Windows 10 / 11 (64-bit)**
 - **Python 3.10+** (check *Add Python to PATH* during install)
 - Legally installed copies of **Drunken Goddess Reflux** and **Buckshot Roulette** (Steam)
 
+### Linux
+- **Linux x86_64** with Steam and **Proton 9.0+** (Proton 11.0 recommended)
+- **Python 3.10+**, plus `python3-venv` if your distro splits it out
+- PyQt6, Pillow and `imageio-ffmpeg` (the launcher script installs them into `.venv` if needed)
+- Optional but recommended: `xdotool` (window focus/minimize) and `grim` (screen-brightness watching on Wayland)
+- Legally installed copies of both games (Steam). *Buckshot Roulette* uses its native Linux build; *Drunken Goddess Reflux* runs through Proton.
+
+> **Linux support is experimental.** The crossover logic is identical to Windows, but desktop integration (window focus, Wayland screen capture, `ptrace` permissions) depends on your distribution.
+
 ## Quick Start / Быстрый старт
 
-1. Download the latest release zip from [**Releases**](https://github.com/KoTle7a/blackout-roulette-mod/releases) (or clone [this repository](https://github.com/KoTle7a/blackout-roulette-mod)) and extract it to any folder (e.g. `C:\Games\BlackoutRoulette`).
+1. Download the latest release zip from [**Releases**](https://github.com/KoTle7a/blackout-roulette-mod/releases) (or clone [this repository](https://github.com/KoTle7a/blackout-roulette-mod)) and extract it to any folder.
 2. Make sure **Steam** is running.
-3. Double-click **`BlackoutRoulette.bat`** to open the launcher and press **ИГРАТЬ / PLAY**.
+3. Start the launcher:
+   - **Windows:** double-click **`BlackoutRoulette.bat`**.
+   - **Linux:** run **`./BlackoutRoulette.sh`** (first `chmod +x BlackoutRoulette.sh` if your archive manager dropped the bit).
+4. Press **ИГРАТЬ / PLAY**.
 
 On first run, the launcher will automatically:
 1. Install Python dependencies (`PyQt6`, `Pillow`, `imageio-ffmpeg`).
-2. Create `config.json` from `config.example.json` and auto-detect both games via Steam libraries / common folders (or let you pick them with *Browse...*).
+2. Create `config.json` from `config.example.json` and auto-detect both games via Steam libraries / Proton prefixes / common folders (or let you pick them with *Browse...*).
 3. Build `mods/buckshot_blackout.pck`, extract Famm spritesheets into `assets/fam_dealer/`, and mix `assets/transition.wav` locally from your installed games.
+
+### Linux: one-time memory permission
+
+Reading a Proton game's memory requires `ptrace` access. On most distributions `kernel.yama.ptrace_scope` is `1`, which blocks it. The launcher prints a reminder if this is the case. Pick one option:
+
+```bash
+# For the current session only (resets on reboot):
+sudo sysctl kernel.yama.ptrace_scope=0
+
+# Or start the launcher with elevated ptrace permission:
+sudo -E ./BlackoutRoulette.sh
+```
+
+To make it permanent (single-user machine you trust):
+
+```bash
+echo 'kernel.yama.ptrace_scope = 0' | sudo tee /etc/sysctl.d/99-blackout-roulette.conf
+sudo sysctl --system
+```
+
+`--test-transition` does not need memory access and works without this step.
 
 ## CLI Commands / Команды консоли
 
 ```bat
+:: Windows
 py src\launcher.py --test-transition   :: Test overlay, audio, and Famm table without Game 1
 py src\launcher.py --attach            :: Attach to an already-running Drunken Goddess Reflux
 py src\launcher.py --monitor-only      :: Print live alcohol values without triggering transition
@@ -59,8 +96,29 @@ py src\launcher.py --no-loop           :: Exit after one Buckshot Roulette match
 py tools\env_check.py                  :: Diagnose detected paths and installed packages
 ```
 
+```bash
+# Linux
+./BlackoutRoulette.sh --test-transition
+./BlackoutRoulette.sh --attach
+./BlackoutRoulette.sh --monitor-only
+./BlackoutRoulette.sh --rebuild-pck
+./BlackoutRoulette.sh --rebuild-sprites
+./BlackoutRoulette.sh --no-loop
+python3 tools/env_check.py
+```
+
+## Linux Notes / Заметки по Linux
+
+- **Proton:** the launcher starts *Drunken Goddess Reflux* directly through the newest Proton found in your Steam libraries (or `tools.proton_path` in `config.json`). It does not use `steam -applaunch`, so the game inherits the mod's environment.
+- **Buckshot Roulette:** Steam ships a native `Buckshot Roulette.x86_64`; the launcher prefers it and passes the patched PCK with `--main-pack`. A Windows `.exe` in the config is automatically launched through Proton instead.
+- **Saves:** Proton save folders are resolved inside `steamapps/compatdata/<appid>/pfx/drive_c/users/...`; Buckshot's native `user://` data lives in `~/.local/share/godot/app_userdata/Buckshot Roulette`.
+- **Screen brightness watcher:** X11 uses Pillow directly. On Wayland install `grim` (or `spectacle`) for the black-screen wait; without it the transition still fires from the memory signal, just without waiting for the in-game fade.
+- **Window focus:** `xdotool` or `wmctrl` is used when available. On pure Wayland without XWayland the overlay still covers the screen, but the game window cannot be enumerated.
+
 ## Troubleshooting / Решение проблем
 
 - **Antivirus / Windows Defender warning:** The mod reads *Drunken Goddess Reflux* memory (`ReadProcessMemory`) and suspends/resumes its process (`NtSuspendProcess`). See [`SECURITY.md`](SECURITY.md) for details.
-- **Cannot read Game 1 memory:** If *Drunken Goddess Reflux* is running as Administrator, launch `BlackoutRoulette.bat` as Administrator too.
-- **Buckshot Roulette updated on Steam:** Click **Пересобрать патч** in the launcher (or run `py src\launcher.py --rebuild-pck`).
+- **Linux: "Access denied ... ptrace"**: see *Linux: one-time memory permission* above.
+- **Linux: `Proton was not found`**: install/update Proton in Steam (`Steam → Settings → Compatibility`), or set `tools.proton_path` to `.../steamapps/common/Proton 11.0/proton`.
+- **Cannot read Game 1 memory on Windows:** If *Drunken Goddess Reflux* is running as Administrator, launch `BlackoutRoulette.bat` as Administrator too.
+- **Buckshot Roulette updated on Steam:** Click **Пересобрать патч** in the launcher (or run `--rebuild-pck`).
