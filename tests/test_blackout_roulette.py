@@ -1076,7 +1076,12 @@ class BlackoutRouletteTests(unittest.TestCase):
             self.assertEqual(found, expected)
 
     def test_game_command_sets_steam_appid_and_relaunch_grace_reattaches(self) -> None:
-        cmd, env = launcher._game_command({}, Path("Game.exe"), ["-culture=ru"], 4150720)
+        with (
+            mock.patch.object(launcher, "IS_LINUX", False),
+            mock.patch.object(launcher, "IS_WINDOWS", True),
+            mock.patch.dict(launcher.os.environ, {}, clear=True),
+        ):
+            cmd, env = launcher._game_command({}, Path("Game.exe"), ["-culture=ru"], 4150720)
         self.assertEqual(cmd, ["Game.exe", "-culture=ru"])
         self.assertEqual(env["SteamAppId"], "4150720")
         self.assertEqual(env["SteamGameId"], "4150720")
