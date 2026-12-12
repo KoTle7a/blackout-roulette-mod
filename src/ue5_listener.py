@@ -8,6 +8,7 @@ from typing import Callable
 from screen_watch import probe_center_screen_luma, wait_for_black_screen_guarded
 from ue5_memory import (
     DEFAULT_USTRUCT_SUPERSTRUCT_OFFSET,
+    IS_LINUX,
     DrinkerStatusSnapshot,
     NON_LIVE_OBJECT_FLAGS,
     RF_ARCHETYPE_OBJECT,
@@ -16,6 +17,8 @@ from ue5_memory import (
     find_pids_by_name,
     get_module_base,
     get_module_base_with_error,
+    linux_ptrace_hint,
+    newest_pids_first,
 )
 
 NON_INSTANCE_FLAGS = NON_LIVE_OBJECT_FLAGS
@@ -252,7 +255,21 @@ _OPTIONAL_UE5_CLASSES = ("BCS_DeathCallWidget",)
 def _is_access_denied_error(err_code: int, exc: Exception | None = None) -> bool:
     if err_code == 5:
         return True
+    if isinstance(exc, PermissionError):
+        return True
     return exc is not None and "err=5" in str(exc)
+
+
+def _permission_error(process_name: str, pid: int, action: str) -> PermissionError:
+    if IS_LINUX:
+        return PermissionError(
+            f"Access denied while {action} {process_name} (pid={pid}). {linux_ptrace_hint()}"
+        )
+    return PermissionError(
+        f"Access denied (WinError 5) {action} {process_name} (pid={pid}). "
+        "If Drunken Goddess Reflux or Steam runs as Administrator, run BlackoutRoulette.bat "
+        "as Administrator too and check Windows Defender / antivirus exclusions."
+    )
 
 
 def _attach_ue5_reader(
@@ -268,30 +285,32 @@ def _attach_ue5_reader(
     rva_cache: dict[int, tuple[list[int], set[int], list[int]]] = {}
 
     while time.monotonic() < deadline:
-        pids = find_pids_by_name(process_name)
+        pids = newest_pids_first(find_pids_by_name(process_name))
         if not pids:
             access_denied_since = None
             time.sleep(0.25)
             continue
 
         saw_pid = True
-        pid = pids[0]
-        base = get_module_base(pid, process_name)
-        if not base:
-            base, mod_err = get_module_base_with_error(pid, process_name)
+        pid = 0
+        base = None
+        mod_err = 0
+        for candidate in pids:
+            base, mod_err = get_module_base_with_error(candidate, process_name)
+            if not base:
+                base = get_module_base(candidate, process_name)
+            if base:
+                pid = candidate
+                break
         if not base:
             if _is_access_denied_error(mod_err):
                 now = time.monotonic()
                 if access_denied_since is None:
                     access_denied_since = now
                 elif (now - access_denied_since) >= 2.0:
-                    raise PermissionError(
-                        f"Access denied (WinError 5) opening {process_name} (pid={pid}). "
-                        "If Drunken Goddess Reflux or Steam runs as Administrator, run BlackoutRoulette.bat "
-                        "as Administrator too and check Windows Defender / antivirus exclusions."
-                    )
+                    raise _permission_error(process_name, pid or pids[0], "opening")
             else:
-                last_err_msg = f"module {process_name} not loaded yet (win_err={mod_err})"
+                last_err_msg = f"module {process_name} not loaded yet (err={mod_err})"
             time.sleep(0.25)
             continue
 
@@ -334,10 +353,7 @@ def _attach_ue5_reader(
                 if access_denied_since is None:
                     access_denied_since = now
                 elif (now - access_denied_since) >= 2.0:
-                    raise PermissionError(
-                        f"Access denied (WinError 5) reading memory of {process_name} (pid={pid}). "
-                        "Launch BlackoutRoulette.bat as Administrator and allow ReadProcessMemory in antivirus."
-                    ) from exc
+                    raise _permission_error(process_name, pid, "reading memory of") from exc
             else:
                 last_err_msg = str(exc)
         time.sleep(0.25)
@@ -433,15 +449,20 @@ def wait_for_player_blackout(
         last_scan_t = -10.0
 
         while True:
-            live_pids = find_pids_by_name(process_name)
+            live_pids = newest_pids_first(find_pids_by_name(process_name))
             if not live_pids:
                 log(f"[UE5] {process_name} exited normally.")
                 return None
             if attached_pid not in live_pids:
                 log(f"[UE5] Process PID changed ({attached_pid} -> {live_pids[0]}), re-attaching...")
                 reader.close()
-                new_pid = live_pids[0]
-                new_base = get_module_base(new_pid, process_name)
+                new_pid = 0
+                new_base = None
+                for candidate in live_pids:
+                    new_base = get_module_base(candidate, process_name)
+                    if new_base:
+                        new_pid = candidate
+                        break
                 if not new_base:
                     time.sleep(0.25)
                     continue

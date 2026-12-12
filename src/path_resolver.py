@@ -5,12 +5,16 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 
 try:
     import winreg
 except ImportError:
     winreg = None  # type: ignore[assignment]
+
+IS_WINDOWS = sys.platform.startswith("win")
+IS_LINUX = sys.platform.startswith("linux")
 
 
 def _is_unset_or_missing(raw: str | None, expect_dir: bool = False) -> bool:
@@ -23,12 +27,22 @@ def _is_unset_or_missing(raw: str | None, expect_dir: bool = False) -> bool:
     return not (p.is_dir() if expect_dir else p.exists())
 
 
-def get_steam_library_dirs() -> list[Path]:
-    """Discover Steam installation and all libraryfolders.vdf roots on Windows."""
-    roots: list[Path] = []
-    steam_paths: list[Path] = []
+def _linux_steam_roots() -> list[Path]:
+    """Common Linux Steam client roots (native, Snap and Flatpak installs)."""
+    home = Path.home()
+    return [
+        home / ".steam" / "steam",
+        home / ".steam" / "root",
+        home / ".local" / "share" / "Steam",
+        home / "snap" / "steam" / "common" / ".local" / "share" / "Steam",
+        home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam",
+    ]
 
-    if winreg is not None:
+
+def _steam_roots() -> list[Path]:
+    """Return candidate Steam client installation roots for the current OS."""
+    roots: list[Path] = []
+    if IS_WINDOWS and winreg is not None:
         for hive, subkey, val_name in (
             (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
             (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
@@ -38,48 +52,146 @@ def get_steam_library_dirs() -> list[Path]:
                 with winreg.OpenKey(hive, subkey) as k:
                     val, _ = winreg.QueryValueEx(k, val_name)
                     if val:
-                        steam_paths.append(Path(str(val)))
+                        roots.append(Path(str(val)))
             except OSError:
                 continue
-
-    steam_paths.extend([
-        Path(r"C:\Program Files (x86)\Steam"),
-        Path(r"C:\Program Files\Steam"),
-        Path(r"D:\Steam"),
-        Path(r"D:\SteamLibrary"),
-        Path(r"E:\SteamLibrary"),
-    ])
-
-    seen: set[Path] = set()
-    for sp in steam_paths:
-        if not sp.exists():
-            continue
-        norm = sp.resolve()
-        if norm not in seen:
-            seen.add(norm)
-            roots.append(norm)
-        vdf = norm / "steamapps" / "libraryfolders.vdf"
-        if vdf.is_file():
-            try:
-                text = vdf.read_text(encoding="utf-8", errors="ignore")
-                for match in re.finditer(r'"path"\s+"([^"]+)"', text):
-                    lib = Path(match.group(1).replace("\\\\", "\\"))
-                    if lib.exists():
-                        rlib = lib.resolve()
-                        if rlib not in seen:
-                            seen.add(rlib)
-                            roots.append(rlib)
-            except OSError:
-                pass
+        roots.extend([
+            Path(r"C:\Program Files (x86)\Steam"),
+            Path(r"C:\Program Files\Steam"),
+            Path(r"D:\Steam"),
+            Path(r"D:\SteamLibrary"),
+            Path(r"E:\SteamLibrary"),
+        ])
+    if IS_LINUX or not IS_WINDOWS:
+        roots.extend(_linux_steam_roots())
     return roots
 
 
+def get_steam_library_dirs() -> list[Path]:
+    """Discover Steam installation and all libraryfolders.vdf roots."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(path: Path) -> None:
+        if not path.exists():
+            return
+        try:
+            norm = path.resolve()
+        except OSError:
+            return
+        if norm not in seen:
+            seen.add(norm)
+            roots.append(norm)
+
+    for sp in _steam_roots():
+        _add(sp)
+        vdf = sp / "steamapps" / "libraryfolders.vdf"
+        if not vdf.is_file():
+            continue
+        try:
+            text = vdf.read_text(encoding="utf-8", errors="ignore")
+            for match in re.finditer(r'"path"\s+"([^"]+)"', text):
+                lib = Path(match.group(1).replace("\\\\", "\\"))
+                _add(lib)
+        except OSError:
+            continue
+    return roots
+
+
+def default_steam_common_dir() -> Path:
+    """Best default folder for the 'Browse...' dialog when picking a game."""
+    for lib in get_steam_library_dirs():
+        common = lib / "steamapps" / "common"
+        if common.is_dir():
+            return common
+    return Path.home()
+
+
+def steam_client_root() -> Path:
+    """Return the Steam client install root used by Proton's runtime environment."""
+    for root in _steam_roots():
+        if (root / "steamapps").is_dir():
+            try:
+                return root.resolve()
+            except OSError:
+                return root
+    return _linux_steam_roots()[0]
+
+
+def compatdata_dir(appid: int | str) -> Path:
+    """Return ``steamapps/compatdata/<appid>`` for the first library that has it."""
+    fallback: Path | None = None
+    for lib in get_steam_library_dirs():
+        candidate = lib / "steamapps" / "compatdata" / str(appid)
+        if fallback is None:
+            fallback = candidate
+        if candidate.is_dir():
+            return candidate
+    return fallback or (steam_client_root() / "steamapps" / "compatdata" / str(appid))
+
+
+def _proton_prefixes(appid: int | str) -> list[Path]:
+    """Return Proton/Wine prefixes (``pfx`` directories) for a Steam app id."""
+    prefixes: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(path: Path) -> None:
+        if not path.is_dir():
+            return
+        try:
+            norm = path.resolve()
+        except OSError:
+            return
+        if norm not in seen:
+            seen.add(norm)
+            prefixes.append(path)
+
+    _add(compatdata_dir(appid) / "pfx")
+    env_prefix = os.environ.get("WINEPREFIX")
+    if env_prefix:
+        _add(Path(env_prefix))
+    _add(Path.home() / ".wine")
+    return prefixes
+
+
+def _proton_user_dirs(prefix: Path) -> list[Path]:
+    """Return per-user directories inside a Wine prefix (usually ``steamuser``)."""
+    users_dir = prefix / "drive_c" / "users"
+    if not users_dir.is_dir():
+        return [users_dir / "steamuser"]
+    users = [p for p in users_dir.iterdir() if (p / "AppData").is_dir()]
+    users.sort(key=lambda p: (p.name != "steamuser", p.name))
+    return users or [users_dir / "steamuser"]
+
+
+def _first_existing_or_default(candidates: list[Path], default: Path) -> Path:
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0] if candidates else default
+
+
+def _windows_appdata_dirs() -> tuple[Path, Path]:
+    local = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    roaming = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+    return local, roaming
+
+
 def find_buckshot_exe() -> Path | None:
-    """Locate Buckshot Roulette.exe across all Steam libraries."""
-    rel_candidates = (
-        Path("steamapps/common/Buckshot Roulette/Buckshot Roulette_windows/Buckshot Roulette.exe"),
-        Path("steamapps/common/Buckshot Roulette/Buckshot Roulette.exe"),
-    )
+    """Locate a runnable Buckshot Roulette binary across all Steam libraries."""
+    if IS_WINDOWS:
+        rel_candidates = (
+            Path("steamapps/common/Buckshot Roulette/Buckshot Roulette_windows/Buckshot Roulette.exe"),
+            Path("steamapps/common/Buckshot Roulette/Buckshot Roulette.exe"),
+            Path("steamapps/common/Buckshot Roulette/Buckshot Roulette_linux/Buckshot Roulette.x86_64"),
+        )
+    else:
+        rel_candidates = (
+            Path("steamapps/common/Buckshot Roulette/Buckshot Roulette_linux/Buckshot Roulette.x86_64"),
+            Path("steamapps/common/Buckshot Roulette/Buckshot Roulette.x86_64"),
+            Path("steamapps/common/Buckshot Roulette/Buckshot Roulette_windows/Buckshot Roulette.exe"),
+            Path("steamapps/common/Buckshot Roulette/Buckshot Roulette.exe"),
+        )
     for lib in get_steam_library_dirs():
         for rel in rel_candidates:
             cand = lib / rel
@@ -141,6 +253,43 @@ def find_drunken_goddess_paths(root_dir: Path) -> tuple[Path | None, Path | None
     return None, None
 
 
+def find_proton_path(cfg: dict | None = None) -> Path | None:
+    """Locate the Proton launcher script (Linux only)."""
+    if not IS_LINUX:
+        return None
+    raw = str((cfg or {}).get("tools", {}).get("proton_path", "auto") or "auto").strip()
+    if raw.lower() != "auto":
+        candidate = Path(raw).expanduser()
+        if candidate.is_dir():
+            candidate = candidate / "proton"
+        if candidate.is_file():
+            return candidate
+    system = shutil.which("proton")
+    if system:
+        return Path(system)
+
+    candidates: list[tuple[float, Path]] = []
+    for lib in get_steam_library_dirs():
+        common = lib / "steamapps" / "common"
+        if not common.is_dir():
+            continue
+        try:
+            for folder in common.iterdir():
+                proton = folder / "proton"
+                if folder.is_dir() and folder.name.startswith("Proton") and proton.is_file():
+                    try:
+                        mtime = proton.stat().st_mtime
+                    except OSError:
+                        mtime = 0.0
+                    candidates.append((mtime, proton))
+        except OSError:
+            continue
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
 def find_ffmpeg_exe() -> Path | None:
     """Locate ffmpeg executable via PATH or imageio_ffmpeg package."""
     which = shutil.which("ffmpeg")
@@ -157,11 +306,50 @@ def find_ffmpeg_exe() -> Path | None:
     return None
 
 
+def normalize_rel_path(value: str | None) -> str | None:
+    """Convert Windows-style relative separators to the host separator on POSIX."""
+    if IS_WINDOWS or not value or not isinstance(value, str):
+        return value
+    if value.lower() == "auto":
+        return value
+    candidate = Path(value)
+    if candidate.is_absolute():
+        return value
+    return value.replace("\\", "/")
+
+
+def _normalize_config_paths(cfg: dict) -> None:
+    if IS_WINDOWS:
+        return
+    g1 = cfg.get("games", {}).get("drunken_goddess_reflux", {})
+    br = cfg.get("games", {}).get("buckshot_roulette", {})
+    tr = cfg.get("transition", {})
+    for container, keys in (
+        (g1, ("save_backup_dir",)),
+        (br, ("patched_pck_path", "fam_voice_dir", "result_file")),
+        (tr, ("audio_file", "sfx_sources_dir")),
+    ):
+        for key in keys:
+            if key in container:
+                container[key] = normalize_rel_path(container[key])
+
+
+def _linux_g1_appdata(appid: int | str, rel: str, fallback: Path) -> Path:
+    candidates: list[Path] = []
+    for prefix in _proton_prefixes(appid):
+        for user in _proton_user_dirs(prefix):
+            candidates.append(user / rel)
+    return _first_existing_or_default(candidates, fallback)
+
+
 def resolve_runtime_paths(cfg: dict, root_dir: Path) -> dict:
     """Fill missing or foreign-PC paths in cfg using Steam/AppData/PATH discovery."""
+    _normalize_config_paths(cfg)
     g1 = cfg.setdefault("games", {}).setdefault("drunken_goddess_reflux", {})
     br = cfg["games"].setdefault("buckshot_roulette", {})
     tools = cfg.setdefault("tools", {})
+    g1_appid = str(g1.get("steam_appid", 4150720))
+    br_appid = str(br.get("steam_appid", 2835570))
 
     if _is_unset_or_missing(g1.get("launcher_exe")) or _is_unset_or_missing(g1.get("shipping_exe")):
         launcher, shipping = find_drunken_goddess_paths(root_dir)
@@ -170,20 +358,56 @@ def resolve_runtime_paths(cfg: dict, root_dir: Path) -> dict:
         if shipping is not None and _is_unset_or_missing(g1.get("shipping_exe")):
             g1["shipping_exe"] = str(shipping)
 
-    local_appdata = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
-    roaming_appdata = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
-
-    if _is_unset_or_missing(g1.get("local_appdata_saved"), expect_dir=True):
-        g1["local_appdata_saved"] = str(local_appdata / "PUKEY_GODDESS_SHOT_TRICK" / "Saved")
-    if _is_unset_or_missing(g1.get("usna_appdata"), expect_dir=True):
-        g1["usna_appdata"] = str(roaming_appdata / "USNA")
-
     if _is_unset_or_missing(br.get("exe_path")):
         b_exe = find_buckshot_exe()
         if b_exe is not None:
             br["exe_path"] = str(b_exe)
+
+    local_appdata, roaming_appdata = _windows_appdata_dirs()
+    if IS_LINUX:
+        g1_local = _linux_g1_appdata(
+            g1_appid,
+            Path("AppData/Local/PUKEY_GODDESS_SHOT_TRICK/Saved"),
+            local_appdata / "PUKEY_GODDESS_SHOT_TRICK" / "Saved",
+        )
+        g1_roaming = _linux_g1_appdata(
+            g1_appid,
+            Path("AppData/Roaming/USNA"),
+            roaming_appdata / "USNA",
+        )
+    else:
+        g1_local = local_appdata / "PUKEY_GODDESS_SHOT_TRICK" / "Saved"
+        g1_roaming = roaming_appdata / "USNA"
+
+    if _is_unset_or_missing(g1.get("local_appdata_saved"), expect_dir=True):
+        g1["local_appdata_saved"] = str(g1_local)
+    if _is_unset_or_missing(g1.get("usna_appdata"), expect_dir=True):
+        g1["usna_appdata"] = str(g1_roaming)
+
+    if IS_LINUX:
+        br_exe = str(br.get("exe_path", ""))
+        native_linux = br_exe.lower().endswith(".x86_64")
+        if native_linux:
+            xdg_data = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
+            br_default_user_dir = xdg_data / "godot" / "app_userdata" / "Buckshot Roulette"
+            if str(br.get("process_name", "")).strip() in ("", "auto", "Buckshot Roulette.exe"):
+                br["process_name"] = Path(br_exe).name
+        else:
+            br_default_user_dir = _linux_g1_appdata(
+                br_appid,
+                Path("AppData/Roaming/Godot/app_userdata/Buckshot Roulette"),
+                roaming_appdata / "Godot" / "app_userdata" / "Buckshot Roulette",
+            )
+    else:
+        br_default_user_dir = roaming_appdata / "Godot" / "app_userdata" / "Buckshot Roulette"
+
     if _is_unset_or_missing(br.get("user_data_dir"), expect_dir=True):
-        br["user_data_dir"] = str(roaming_appdata / "Godot" / "app_userdata" / "Buckshot Roulette")
+        br["user_data_dir"] = str(br_default_user_dir)
+
+    if IS_LINUX and _is_unset_or_missing(tools.get("proton_path")):
+        proton = find_proton_path(cfg)
+        if proton is not None:
+            tools["proton_path"] = str(proton)
 
     if _is_unset_or_missing(tools.get("ffmpeg_exe")):
         ff = find_ffmpeg_exe()

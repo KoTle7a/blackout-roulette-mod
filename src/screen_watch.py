@@ -5,6 +5,7 @@ import ctypes.wintypes as wt
 import time
 from typing import Callable
 
+from platform_compat import IS_LINUX, capture_screen_image, screen_capture_available
 from ue5_memory import find_pids_by_name
 
 if hasattr(ctypes, "WinDLL"):
@@ -121,8 +122,39 @@ def _ensure_dpi_aware() -> None:
         pass
 
 
+def _probe_linux_screen_luma(grid_w: int = GRID_W, grid_h: int = GRID_H) -> tuple[float, float, float] | None:
+    """Capture the central 80% of the screen with PIL/grim and return (avg, p90, max)."""
+    image = capture_screen_image()
+    if image is None:
+        return None
+    try:
+        from PIL import Image
+
+        width, height = image.size
+        if width <= 0 or height <= 0:
+            return None
+        box = (
+            int(width * 0.10),
+            int(height * 0.10),
+            max(int(width * 0.10) + 1, int(width * 0.90)),
+            max(int(height * 0.10) + 1, int(height * 0.90)),
+        )
+        small = image.crop(box).convert("RGB").resize((grid_w, grid_h), Image.Resampling.HAMMING)
+        pixels = list(small.getdata())
+        lumas = [0.2126 * r + 0.7152 * g + 0.0722 * b for r, g, b in pixels]
+        if not lumas:
+            return None
+        lumas.sort()
+        p90_idx = min(len(lumas) - 1, int(len(lumas) * 0.90))
+        return (sum(lumas) / len(lumas), lumas[p90_idx], lumas[-1])
+    except Exception:
+        return None
+
+
 def probe_center_screen_luma(grid_w: int = GRID_W, grid_h: int = GRID_H) -> tuple[float, float, float] | None:
-    """Capture the central 80% of the primary screen into an 8x6 HALFTONE grid via GDI and return (avg, p90, max)."""
+    """Capture the central 80% of the primary screen into an 8x6 HALFTONE grid and return (avg, p90, max)."""
+    if IS_LINUX:
+        return _probe_linux_screen_luma(grid_w, grid_h)
     if user32 is None or gdi32 is None:
         return None
     _ensure_dpi_aware()
@@ -195,6 +227,7 @@ def wait_for_black_screen_guarded(
     clock_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] = print,
+    proceed_when_probe_missing: bool = False,
 ) -> bool:
     """Wait until screen stays dark for confirm_s after min_delay_s (or scene changes post-bust).
 
@@ -206,6 +239,7 @@ def wait_for_black_screen_guarded(
     max_timeout = max(min_delay, float(timeout_s))
     poll_interval = max(0.01, float(poll_s))
     dark_since: float | None = None
+    missing_probe_since: float | None = None
 
     while True:
         if should_cancel is not None:
@@ -229,6 +263,7 @@ def wait_for_black_screen_guarded(
 
             stats = sample_luma()
             if stats is not None:
+                missing_probe_since = None
                 if len(stats) >= 3:
                     avg_luma, bound_luma, max_luma = stats[0], stats[1], stats[2]
                 else:
@@ -247,6 +282,15 @@ def wait_for_black_screen_guarded(
                     dark_since = None
             else:
                 dark_since = None
+                if proceed_when_probe_missing:
+                    if missing_probe_since is None:
+                        missing_probe_since = now
+                    elif (now - missing_probe_since) >= 0.2:
+                        log(
+                            "[UE5] Screen capture is unavailable on this desktop; "
+                            "proceeding on the memory blackout signal alone."
+                        )
+                        return True
 
         sleep_fn(poll_interval)
 
@@ -295,6 +339,7 @@ def wait_for_black_screen(
         clock_fn=clock_fn,
         sleep_fn=sleep_fn,
         log=log,
+        proceed_when_probe_missing=IS_LINUX and not screen_capture_available(),
     )
     if not ok:
         return reason_box[0]

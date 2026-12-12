@@ -1,7 +1,6 @@
 """Main orchestrator launcher for the Blackout Roulette crossover mod."""
 
 import argparse
-import ctypes
 import json
 import os
 import subprocess
@@ -24,7 +23,20 @@ from overlay import (
     restore_window_for_pids,
     run_transition_overlay,
 )
-from path_resolver import resolve_runtime_paths
+from path_resolver import (
+    compatdata_dir,
+    default_steam_common_dir,
+    find_proton_path,
+    normalize_rel_path,
+    resolve_runtime_paths,
+    steam_client_root,
+)
+from platform_compat import (
+    IS_LINUX,
+    IS_WINDOWS,
+    game_visible_path,
+    send_enter_key,
+)
 from pck_patcher import build_patched_pck
 from save_manager import backup_saves, has_backup, restore_saves
 from ue5_listener import find_all_status_components, wait_for_player_blackout
@@ -32,10 +44,38 @@ from ue5_memory import (
     UE5ProcessReader,
     find_pids_by_name,
     get_module_base,
+    newest_pids_first,
     resume_pids,
     suspend_pids,
     terminate_pids,
 )
+
+
+def _game_command(
+    cfg: dict,
+    exe_path: Path,
+    extra_args: list[str],
+    appid: int | str,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Build a native command on Windows or a Proton command for Wine .exe files on Linux."""
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    exe_path = Path(exe_path)
+    if IS_WINDOWS or not IS_LINUX or exe_path.suffix.lower() != ".exe":
+        return [str(exe_path), *extra_args], env
+    proton = find_proton_path(cfg)
+    if proton is None:
+        raise RuntimeError(
+            "Proton was not found. Install 'Proton 9.0' or newer in Steam, or set "
+            "tools.proton_path in config.json to the Proton launcher script."
+        )
+    env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(steam_client_root())
+    env["STEAM_COMPAT_DATA_PATH"] = str(compatdata_dir(appid))
+    env["SteamAppId"] = str(appid)
+    env["SteamGameId"] = str(appid)
+    return [str(proton), "run", str(exe_path), *extra_args], env
 
 
 def load_config(config_path: Path) -> dict:
@@ -94,8 +134,8 @@ def _prompt_missing_game_paths(cfg: dict, config_path: Path, need_game1: bool = 
             chosen, _ = QFileDialog.getOpenFileName(
                 None,
                 "Выберите Buckshot Roulette.exe",
-                r"C:\Program Files (x86)\Steam\steamapps\common",
-                "Executable (*.exe)",
+                str(default_steam_common_dir()),
+                "Executable (*.exe *.x86_64)",
             )
             if chosen:
                 br["exe_path"] = str(Path(chosen))
@@ -109,7 +149,8 @@ def _prompt_missing_game_paths(cfg: dict, config_path: Path, need_game1: bool = 
 
 
 def _resolve_root_path(raw: str | Path) -> Path:
-    p = Path(raw)
+    text = normalize_rel_path(str(raw)) or str(raw)
+    p = Path(text)
     return p if p.is_absolute() else (ROOT_DIR / p)
 
 
@@ -229,34 +270,44 @@ def launch_buckshot_process(
     """Launch Buckshot Roulette directly into the table revival scene via --main-pack."""
     br = cfg["games"]["buckshot_roulette"]
     exe_path = Path(br["exe_path"])
-    env = os.environ.copy()
-    env["BLACKOUT_ROULETTE"] = "1"
-    env["BLACKOUT_PLAYER_NAME"] = str(br.get("player_name", "NICKNAME"))
-    env["BLACKOUT_START_BATCH"] = str(br.get("start_batch", 0))
-    env["BLACKOUT_FAM_DIR"] = str(ROOT_DIR / "assets" / "fam_dealer")
-    env["BLACKOUT_FAM_VOICE_DIR"] = str(_resolve_root_path(br.get("fam_voice_dir", "assets/fam_voice")))
-    env["BLACKOUT_FAM_WHITE_GLOVES"] = "1" if br.get("fam_white_gloves", True) else "0"
-    env["BLACKOUT_FAM_LINES"] = "1" if br.get("fam_lines", True) else "0"
-    env["BLACKOUT_SINGLE_ROUND"] = "1" if br.get("single_round_roulette", False) else "0"
+    native = not (IS_LINUX and exe_path.suffix.lower() == ".exe")
+    extra_env = {
+        "BLACKOUT_ROULETTE": "1",
+        "BLACKOUT_PLAYER_NAME": str(br.get("player_name", "NICKNAME")),
+        "BLACKOUT_START_BATCH": str(br.get("start_batch", 0)),
+        "BLACKOUT_FAM_DIR": game_visible_path(ROOT_DIR / "assets" / "fam_dealer", native),
+        "BLACKOUT_FAM_VOICE_DIR": game_visible_path(
+            _resolve_root_path(br.get("fam_voice_dir", "assets/fam_voice")), native
+        ),
+        "BLACKOUT_FAM_WHITE_GLOVES": "1" if br.get("fam_white_gloves", True) else "0",
+        "BLACKOUT_FAM_LINES": "1" if br.get("fam_lines", True) else "0",
+        "BLACKOUT_SINGLE_ROUND": "1" if br.get("single_round_roulette", False) else "0",
+    }
     lang = str(cfg.get("language", "")).strip().lower()
     if lang in ("ru", "en"):
-        env["BLACKOUT_LANGUAGE"] = lang.upper()
+        extra_env["BLACKOUT_LANGUAGE"] = lang.upper()
     if result_file is not None:
         result_file.parent.mkdir(parents=True, exist_ok=True)
         if result_file.exists():
             result_file.unlink()
-        env["BLACKOUT_RESULT_FILE"] = str(result_file)
-    else:
-        env.pop("BLACKOUT_RESULT_FILE", None)
+        extra_env["BLACKOUT_RESULT_FILE"] = game_visible_path(result_file, native)
 
-    cmd = [
-        str(exe_path),
+    args = [
         "--fullscreen",
         "--main-pack",
-        str(pck_path),
+        game_visible_path(pck_path, native),
         "--",
         "--blackout-crossover",
     ]
+    cmd, env = _game_command(
+        cfg,
+        exe_path,
+        args,
+        br.get("steam_appid", 2835570),
+        extra_env=extra_env,
+    )
+    if result_file is None:
+        env.pop("BLACKOUT_RESULT_FILE", None)
     print(f"[Orchestrator] Launching Buckshot Roulette: {cmd}")
     return subprocess.Popen(cmd, cwd=str(exe_path.parent), env=env)
 
@@ -313,15 +364,23 @@ def start_game1(cfg: dict) -> int:
     """Launch Drunken Goddess Reflux with the selected language and return its launcher PID."""
     g1 = cfg["games"]["drunken_goddess_reflux"]
     launcher_exe = Path(g1["launcher_exe"])
-    if not launcher_exe.exists():
-        raise FileNotFoundError(f"Game 1 launcher not found: {launcher_exe}")
-    cmd = [str(launcher_exe)]
+    shipping_exe = Path(str(g1.get("shipping_exe", "")))
+    game_exe = launcher_exe
+    if IS_LINUX and shipping_exe.is_file():
+        # The Windows bootstrapper is unnecessary under Proton; start the game directly.
+        game_exe = shipping_exe
+    elif not launcher_exe.is_file() and shipping_exe.is_file():
+        game_exe = shipping_exe
+    if not game_exe.exists():
+        raise FileNotFoundError(f"Game 1 launcher not found: {game_exe}")
+    args: list[str] = []
     lang = str(cfg.get("language", "")).strip().lower()
     if lang in ("ru", "en"):
         _apply_ue5_language_ini(cfg, lang)
-        cmd.append(f"-culture={lang}")
+        args.append(f"-culture={lang}")
+    cmd, env = _game_command(cfg, game_exe, args, g1.get("steam_appid", 4150720))
     print(f"[Orchestrator] Starting Drunken Goddess Reflux: {cmd}")
-    proc = subprocess.Popen(cmd, cwd=str(launcher_exe.parent))
+    proc = subprocess.Popen(cmd, cwd=str(game_exe.parent), env=env)
     return proc.pid
 
 
@@ -388,11 +447,16 @@ def wait_for_buckshot_result(
 
 def _player_component_live(ship_name: str) -> bool:
     """Return True if Game 1 has loaded into gameplay with a live [PLAYER] status component."""
-    pids = find_pids_by_name(ship_name)
+    pids = newest_pids_first(find_pids_by_name(ship_name))
     if not pids:
         return False
-    pid = pids[0]
-    base = get_module_base(pid, ship_name)
+    pid = 0
+    base = None
+    for candidate in pids:
+        base = get_module_base(candidate, ship_name)
+        if base:
+            pid = candidate
+            break
     if not base:
         return False
     reader: UE5ProcessReader | None = None
@@ -423,10 +487,6 @@ def _player_component_live(ship_name: str) -> bool:
 
 def _auto_continue_game1_worker(ship_name: str, done_flag: list[bool], timeout_s: float = 12.0) -> None:
     """Wait for Game 1 main menu after restart and send Enter to press focused 'Continue'."""
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    WM_KEYDOWN = 0x0100
-    WM_KEYUP = 0x0101
-    VK_RETURN = 0x0D
     deadline = time.monotonic() + timeout_s
     menu_ready_at: float | None = None
     last_enter_at = 0.0
@@ -435,7 +495,7 @@ def _auto_continue_game1_worker(ship_name: str, done_flag: list[bool], timeout_s
         while time.monotonic() < deadline:
             if _player_component_live(ship_name):
                 return
-            pids = find_pids_by_name(ship_name)
+            pids = newest_pids_first(find_pids_by_name(ship_name))
             if pids:
                 hwnd = find_visible_window_for_pid(pids[0], ignore_minimized=True)
                 if hwnd:
@@ -443,9 +503,7 @@ def _auto_continue_game1_worker(ship_name: str, done_flag: list[bool], timeout_s
                     if menu_ready_at is None:
                         menu_ready_at = now + 2.2
                     elif now >= menu_ready_at and (now - last_enter_at) >= 0.75:
-                        user32.PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0)
-                        time.sleep(0.05)
-                        user32.PostMessageW(hwnd, WM_KEYUP, VK_RETURN, 0)
+                        send_enter_key(hwnd)
                         last_enter_at = now
             time.sleep(0.25)
     finally:

@@ -34,18 +34,18 @@
       "game_version": "v2.2.0 hotfix 6",
       "steam_appid": 2835570,
       "user_data_dir": "auto",
-      "patched_pck_path": "mods\\buckshot_blackout.pck",
+      "patched_pck_path": "mods/buckshot_blackout.pck",
       "player_name": "NICKNAME",
       "start_batch": 0,
       "single_round_roulette": false,
       "fam_white_gloves": true,
       "fam_lines": true,
-      "fam_voice_dir": "assets\\fam_voice",
-      "result_file": "mods\\blackout_result.txt",
+      "fam_voice_dir": "assets/fam_voice",
+      "result_file": "mods/blackout_result.txt",
       "launch_args": [
         "--fullscreen",
         "--main-pack",
-        "mods\\buckshot_blackout.pck",
+        "mods/buckshot_blackout.pck",
         "--",
         "--blackout-crossover"
       ]
@@ -62,11 +62,12 @@
     "return_fade_out_ms": 800,
     "max_wait_return_game_ms": 20000,
     "loop_on_return": true,
-    "audio_file": "assets\\transition.wav",
-    "sfx_sources_dir": "assets\\sfx"
+    "audio_file": "assets/transition.wav",
+    "sfx_sources_dir": "assets/sfx"
   },
   "tools": {
     "python_launcher": "py",
-    "ffmpeg_exe": "auto"
+    "ffmpeg_exe": "auto",
+    "proton_path": "auto"
   }
 }

@@ -22,7 +22,7 @@ def main() -> None:
     src_dir = str(root / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
-    from path_resolver import resolve_runtime_paths
+    from path_resolver import find_proton_path, resolve_runtime_paths
 
     cfg_path = root / "config.json"
     if not cfg_path.is_file():
@@ -31,6 +31,7 @@ def main() -> None:
 
     print("=== BlackoutRoulette Environment Check ===")
     print(f"Workspace: {root}")
+    print(f"Platform: {sys.platform}")
     print(f"Python: {sys.version.split()[0]} ({sys.executable})")
 
     p1 = cfg["games"]["drunken_goddess_reflux"]
@@ -49,6 +50,16 @@ def main() -> None:
     print("\n[Tools & Binaries]")
     ffmpeg_p = Path(cfg["tools"]["ffmpeg_exe"])
     print(f"  ffmpeg: {'OK' if ffmpeg_p.exists() else 'MISSING'} -> {ffmpeg_p}")
+    if sys.platform.startswith("linux"):
+        proton = find_proton_path(cfg)
+        print(f"  proton: {'OK' if proton else 'MISSING'} -> {proton or 'install Proton in Steam'}")
+        try:
+            scope = Path("/proc/sys/kernel/yama/ptrace_scope").read_text().strip()
+            print(f"  ptrace_scope: {scope} {'(OK)' if scope == '0' else '(needs sudo sysctl kernel.yama.ptrace_scope=0)'}")
+        except OSError:
+            print("  ptrace_scope: not exposed by this kernel")
+        for tool in ("xdotool", "wmctrl", "grim", "spectacle"):
+            print(f"  {tool}: {shutil.which(tool) or 'NOT IN PATH'}")
     for cmd in ("dotnet", "git", "godot", "gdre_tools"):
         print(f"  {cmd}: {shutil.which(cmd) or 'NOT IN PATH'}")
 
