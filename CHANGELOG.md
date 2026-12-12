@@ -2,6 +2,16 @@
 
 All notable changes to **Blackout Roulette** will be documented in this file.
 
+## [0.0.3] - 2026-12-12
+
+### Added / Fixed
+- Experimental **Linux (Steam + Proton)** support contributed by [@ArThirtyFour](https://github.com/ArThirtyFour) in [#1](https://github.com/KoTle7a/blackout-roulette-mod/pull/1):
+  - New `BlackoutRoulette.sh` launcher script and `src/platform_compat.py` cross-platform abstraction layer.
+  - Linux `/proc/<pid>/mem` & `/proc/<pid>/maps` UE5 reader, `SIGSTOP`/`SIGCONT` process freezing, Proton prefix / save discovery, and native `Buckshot Roulette.x86_64` launch support.
+  - X11 / Wayland (`grim` / `spectacle`) screen-brightness watching, `xdotool`/`wmctrl` window management, and `paplay`/`pw-play`/`aplay` audio fallback.
+- Made `PyQt6.QtMultimedia` optional in `src/overlay.py` so headless/minimal Linux setups fall back to system audio players instead of failing on missing `libva-drm.so.2`.
+- Added `ubuntu-latest` alongside `windows-latest` in `.github/workflows/ci.yml` and fixed Windows compatibility across the new Linux unit tests.
+
 ## [0.0.2] - 2026-12-12
 
 ### Added / Fixed

@@ -1,6 +1,6 @@
 # Blackout Roulette
 
-![Version](https://img.shields.io/badge/version-0.0.2-crimson)
+![Version](https://img.shields.io/badge/version-0.0.3-crimson)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20(Proton)-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)
 ![License](https://img.shields.io/badge/license-MIT-green)
