@@ -1,4 +1,4 @@
-"""Blackout Roulette v0.0.1 — Atmospheric PyQt6 Mod Launcher (RU / EN)."""
+"""Blackout Roulette v0.0.2 — Atmospheric PyQt6 Mod Launcher (RU / EN)."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-MOD_VERSION = "0.0.1"
+MOD_VERSION = "0.0.2"
 SRC_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SRC_DIR.parent
 if str(SRC_DIR) not in sys.path:

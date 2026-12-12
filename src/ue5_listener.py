@@ -15,6 +15,7 @@ from ue5_memory import (
     UE5ProcessReader,
     find_pids_by_name,
     get_module_base,
+    get_module_base_with_error,
 )
 
 NON_INSTANCE_FLAGS = NON_LIVE_OBJECT_FLAGS
@@ -239,6 +240,163 @@ def evaluate_blackout_trigger(
     return None
 
 
+_REQUIRED_UE5_CLASSES = (
+    "BCS_DrinkerStatusComponent",
+    "BCS_Drinker_Player",
+    "BCS_Drinker_Bartender",
+    "BCS_Drinker",
+)
+_OPTIONAL_UE5_CLASSES = ("BCS_DeathCallWidget",)
+
+
+def _is_access_denied_error(err_code: int, exc: Exception | None = None) -> bool:
+    if err_code == 5:
+        return True
+    return exc is not None and "err=5" in str(exc)
+
+
+def _attach_ue5_reader(
+    process_name: str,
+    startup_timeout_s: float,
+    log: Callable[[str], None],
+) -> tuple[UE5ProcessReader, int]:
+    """Attach to Game 1, resolve UE5 RVAs via signature scan, and fail fast on WinError 5."""
+    deadline = time.monotonic() + startup_timeout_s
+    saw_pid = False
+    access_denied_since: float | None = None
+    last_err_msg = ""
+    rva_cache: dict[int, tuple[list[int], set[int], list[int]]] = {}
+
+    while time.monotonic() < deadline:
+        pids = find_pids_by_name(process_name)
+        if not pids:
+            access_denied_since = None
+            time.sleep(0.25)
+            continue
+
+        saw_pid = True
+        pid = pids[0]
+        base = get_module_base(pid, process_name)
+        if not base:
+            base, mod_err = get_module_base_with_error(pid, process_name)
+        if not base:
+            if _is_access_denied_error(mod_err):
+                now = time.monotonic()
+                if access_denied_since is None:
+                    access_denied_since = now
+                elif (now - access_denied_since) >= 2.0:
+                    raise PermissionError(
+                        f"Access denied (WinError 5) opening {process_name} (pid={pid}). "
+                        "If Drunken Goddess Reflux or Steam runs as Administrator, run BlackoutRoulette.bat "
+                        "as Administrator too and check Windows Defender / antivirus exclusions."
+                    )
+            else:
+                last_err_msg = f"module {process_name} not loaded yet (win_err={mod_err})"
+            time.sleep(0.25)
+            continue
+
+        r: UE5ProcessReader | None = None
+        try:
+            r = UE5ProcessReader(pid, base)
+            access_denied_since = None
+            if hasattr(r, "resolve_runtime_rvas"):
+                if pid in rva_cache:
+                    gu_cands, gu_scanned, fn_cands = rva_cache[pid]
+                    r._guobject_array_candidates = list(gu_cands)
+                    r._guobject_scanned = set(gu_scanned)
+                    r._fname_pool_candidates = list(fn_cands)
+                    r.rva_fname_pool = fn_cands[0]
+                    if hasattr(r, "select_live_guobject_array"):
+                        r.select_live_guobject_array()
+                else:
+                    r.resolve_runtime_rvas()
+                    rva_cache[pid] = (
+                        list(getattr(r, "_guobject_array_candidates", [r.rva_guobject_array])),
+                        set(getattr(r, "_guobject_scanned", set())),
+                        list(getattr(r, "_fname_pool_candidates", [r.rva_fname_pool])),
+                    )
+
+            obj_ptr, num_el = r.get_guobject_array_info()
+            if obj_ptr and num_el > 5000:
+                mode = getattr(r, "discovery_mode", "static")
+                gu_rva = getattr(r, "rva_guobject_array", 0)
+                fn_rva = getattr(r, "rva_fname_pool", 0)
+                extra = f", mode={mode}, guobj=+{gu_rva:#x}, fname=+{fn_rva:#x}" if gu_rva else ""
+                log(f"[UE5] Attached to {process_name} (pid={pid}, base={base:#x}, UObjects={num_el}{extra})")
+                return r, pid
+            last_err_msg = f"UE5 objects initializing (obj_ptr={obj_ptr:#x}, num_el={num_el})"
+            r.close()
+        except OSError as exc:
+            if r is not None:
+                r.close()
+            if _is_access_denied_error(0, exc):
+                now = time.monotonic()
+                if access_denied_since is None:
+                    access_denied_since = now
+                elif (now - access_denied_since) >= 2.0:
+                    raise PermissionError(
+                        f"Access denied (WinError 5) reading memory of {process_name} (pid={pid}). "
+                        "Launch BlackoutRoulette.bat as Administrator and allow ReadProcessMemory in antivirus."
+                    ) from exc
+            else:
+                last_err_msg = str(exc)
+        time.sleep(0.25)
+
+    if not saw_pid:
+        raise TimeoutError(
+            f"Game process '{process_name}' did not start within {startup_timeout_s:.0f}s. "
+            "Verify the Game 1 .exe path in the launcher and check if Steam blocked/delayed launch."
+        )
+    raise TimeoutError(
+        f"Timed out waiting for {process_name} to initialize UE5 objects ({last_err_msg or 'GUObjectArray unreadable'}). "
+        "If Drunken Goddess Reflux just updated, share this log so signatures/offsets can be checked."
+    )
+
+
+def _calibrate_reader_classes(
+    reader: UE5ProcessReader,
+    process_name: str,
+    log: Callable[[str], None] | None = None,
+) -> tuple[int, int, int, int, int] | None:
+    """Resolve required BCS_* UClass pointers and calibrate SuperStruct / FNamePool / property offsets."""
+    sc_status = sc_player = sc_bartender = sc_drinker = sc_death_widget = 0
+    while not (sc_status and sc_player and sc_bartender and sc_drinker):
+        if not find_pids_by_name(process_name):
+            return None
+        if hasattr(reader, "resolve_required_classes"):
+            classes = reader.resolve_required_classes(_REQUIRED_UE5_CLASSES, _OPTIONAL_UE5_CLASSES)
+            sc_status = classes.get("BCS_DrinkerStatusComponent", 0)
+            sc_player = classes.get("BCS_Drinker_Player", 0)
+            sc_bartender = classes.get("BCS_Drinker_Bartender", 0)
+            sc_drinker = classes.get("BCS_Drinker", 0)
+            sc_death_widget = classes.get("BCS_DeathCallWidget", 0)
+        else:
+            sc_status = reader.get_static_class("BCS_DrinkerStatusComponent")
+            sc_player = reader.get_static_class("BCS_Drinker_Player")
+            sc_bartender = reader.get_static_class("BCS_Drinker_Bartender")
+            sc_drinker = reader.get_static_class("BCS_Drinker")
+            sc_death_widget = reader.get_static_class("BCS_DeathCallWidget")
+        if not (sc_status and sc_player and sc_bartender and sc_drinker):
+            time.sleep(0.2)
+
+    super_off = reader.detect_superstruct_offset(sc_player, sc_drinker, sc_bartender)
+    if getattr(reader, "fname_blocks_offset", None) is None:
+        reader.calibrate_fname_pool(sc_status, "BCS_DrinkerStatusComponent")
+    fname_off = getattr(reader, "fname_blocks_offset", None)
+    field_offs = reader.calibrate_drinker_status_offsets(sc_status)
+    if log is not None:
+        fn_rva = getattr(reader, "rva_fname_pool", 0)
+        log(
+            f"[UE5] Calibrated: SuperStruct=+{super_off:#x}, "
+            f"FNamePool={f'+{fn_rva:#x} Blocks+{fname_off:#x}' if fname_off is not None else 'disabled'}, "
+            f"Classes(status={sc_status:#x}, player={sc_player:#x}), "
+            f"Fields(cur=+{field_offs['AlcoholCurrent']:#x}, max=+{field_offs['AlcoholMax']:#x}, "
+            f"pct=+{field_offs['AlcoholCurrentPercent']:#x}, busted=+{field_offs['bBusted']:#x}, "
+            f"sealed=+{field_offs['bFamDefeatSealedOnCheer']:#x})"
+        )
+    return sc_status, sc_player, sc_bartender, sc_drinker, sc_death_widget
+
+
 def wait_for_player_blackout(
     process_name: str,
     poll_interval_s: float = 0.05,
@@ -259,59 +417,13 @@ def wait_for_player_blackout(
     log: Callable[[str], None] = print,
 ) -> DrinkerStatusSnapshot | None:
     """Block until the player loses by alcohol overdose, or return None if the game exits normally."""
-    deadline = time.monotonic() + startup_timeout_s
-    reader: UE5ProcessReader | None = None
-    attached_pid: int | None = None
-
-    while time.monotonic() < deadline:
-        pids = find_pids_by_name(process_name)
-        if pids:
-            pid = pids[0]
-            base = get_module_base(pid, process_name)
-            if base:
-                try:
-                    r = UE5ProcessReader(pid, base)
-                    obj_ptr, num_el = r.get_guobject_array_info()
-                    if obj_ptr and num_el > 5000:
-                        reader = r
-                        attached_pid = pid
-                        log(f"[UE5] Attached to {process_name} (pid={pid}, base={base:#x}, UObjects={num_el})")
-                        break
-                    r.close()
-                except OSError:
-                    pass
-        time.sleep(0.25)
-
-    if reader is None:
-        raise TimeoutError(f"Timed out waiting for {process_name} to initialize UE5 objects")
+    reader, attached_pid = _attach_ue5_reader(process_name, startup_timeout_s, log)
 
     try:
-        sc_status = 0
-        sc_player = 0
-        sc_bartender = 0
-        sc_drinker = 0
-        sc_death_widget = 0
-        while not (sc_status and sc_player and sc_bartender and sc_drinker):
-            if not find_pids_by_name(process_name):
-                return None
-            sc_status = reader.get_static_class("BCS_DrinkerStatusComponent")
-            sc_player = reader.get_static_class("BCS_Drinker_Player")
-            sc_bartender = reader.get_static_class("BCS_Drinker_Bartender")
-            sc_drinker = reader.get_static_class("BCS_Drinker")
-            sc_death_widget = reader.get_static_class("BCS_DeathCallWidget")
-            if not (sc_status and sc_player and sc_bartender and sc_drinker):
-                time.sleep(0.2)
-
-        super_off = reader.detect_superstruct_offset(sc_player, sc_drinker, sc_bartender)
-        fname_off = reader.calibrate_fname_pool(sc_status, "BCS_DrinkerStatusComponent")
-        field_offs = reader.calibrate_drinker_status_offsets(sc_status)
-        log(
-            f"[UE5] Calibrated: SuperStruct=+{super_off:#x}, "
-            f"FNamePool.Blocks={f'+{fname_off:#x}' if fname_off is not None else 'disabled'}, "
-            f"Fields(cur=+{field_offs['AlcoholCurrent']:#x}, max=+{field_offs['AlcoholMax']:#x}, "
-            f"pct=+{field_offs['AlcoholCurrentPercent']:#x}, busted=+{field_offs['bBusted']:#x}, "
-            f"sealed=+{field_offs['bFamDefeatSealedOnCheer']:#x})"
-        )
+        calibrated = _calibrate_reader_classes(reader, process_name, log=log)
+        if calibrated is None:
+            return None
+        sc_status, sc_player, sc_bartender, sc_drinker, sc_death_widget = calibrated
 
         subclass_cache: dict[tuple[int, int], bool] = {}
         tracked_comps: dict[int, tuple[str, int]] = {}  # comp_addr -> (role, outer_addr)
@@ -334,15 +446,13 @@ def wait_for_player_blackout(
                     time.sleep(0.25)
                     continue
                 reader = UE5ProcessReader(new_pid, new_base)
+                if hasattr(reader, "resolve_runtime_rvas"):
+                    reader.resolve_runtime_rvas()
                 attached_pid = new_pid
-                sc_status = reader.get_static_class("BCS_DrinkerStatusComponent")
-                sc_player = reader.get_static_class("BCS_Drinker_Player")
-                sc_bartender = reader.get_static_class("BCS_Drinker_Bartender")
-                sc_drinker = reader.get_static_class("BCS_Drinker")
-                sc_death_widget = reader.get_static_class("BCS_DeathCallWidget")
-                reader.detect_superstruct_offset(sc_player, sc_drinker, sc_bartender)
-                reader.calibrate_fname_pool(sc_status, "BCS_DrinkerStatusComponent")
-                reader.calibrate_drinker_status_offsets(sc_status)
+                recal = _calibrate_reader_classes(reader, process_name, log=None)
+                if recal is None:
+                    return None
+                sc_status, sc_player, sc_bartender, sc_drinker, sc_death_widget = recal
                 subclass_cache.clear()
                 tracked_comps.clear()
                 trackers.clear()

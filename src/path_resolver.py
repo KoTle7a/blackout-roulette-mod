@@ -105,21 +105,39 @@ def find_drunken_goddess_paths(root_dir: Path) -> tuple[Path | None, Path | None
         Path(r"E:\Games"),
     ])
 
-    folder_names = ("PUKEY GODDESS SHOT TRICK", "Drunken Goddess Reflux", "PUKEY_GODDESS_SHOT_TRICK")
+    folder_names = (
+        "PUKEY GODDESS SHOT TRICK",
+        "PUKEY GODDESS SHOT",
+        "Drunken Goddess Reflux",
+        "PUKEY_GODDESS_SHOT_TRICK",
+    )
+
+    def _probe_g1_folder(folder: Path) -> tuple[Path, Path] | None:
+        if not folder.is_dir():
+            return None
+        launcher = folder / "PUKEY_GODDESS_SHOT_TRICK.exe"
+        shipping = folder / "PUKEY_GODDESS_SHOT_TRICK" / "Binaries" / "Win64" / "PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe"
+        if launcher.is_file() or shipping.is_file():
+            return (
+                launcher if launcher.is_file() else shipping,
+                shipping if shipping.is_file() else launcher,
+            )
+        return None
+
     for base in search_bases:
         if not base.exists():
             continue
         for fname in folder_names:
-            folder = base / fname
-            if not folder.is_dir():
-                continue
-            launcher = folder / "PUKEY_GODDESS_SHOT_TRICK.exe"
-            shipping = folder / "PUKEY_GODDESS_SHOT_TRICK" / "Binaries" / "Win64" / "PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe"
-            if launcher.is_file() or shipping.is_file():
-                return (
-                    launcher if launcher.is_file() else shipping,
-                    shipping if shipping.is_file() else launcher,
-                )
+            hit = _probe_g1_folder(base / fname)
+            if hit is not None:
+                return hit
+        try:
+            for sub in base.iterdir():
+                hit = _probe_g1_folder(sub)
+                if hit is not None:
+                    return hit
+        except OSError:
+            continue
     return None, None
 
 

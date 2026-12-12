@@ -398,17 +398,21 @@ def _player_component_live(ship_name: str) -> bool:
     reader: UE5ProcessReader | None = None
     try:
         reader = UE5ProcessReader(pid, base)
+        reader.resolve_runtime_rvas()
         _ptr, num_el = reader.get_guobject_array_info()
         if num_el < 5000:
             return False
-        sc_status = reader.get_static_class("BCS_DrinkerStatusComponent")
-        sc_player = reader.get_static_class("BCS_Drinker_Player")
-        sc_bartender = reader.get_static_class("BCS_Drinker_Bartender")
-        sc_drinker = reader.get_static_class("BCS_Drinker")
+        classes = reader.resolve_required_classes(
+            ("BCS_DrinkerStatusComponent", "BCS_Drinker_Player", "BCS_Drinker_Bartender", "BCS_Drinker"),
+        )
+        sc_status = classes.get("BCS_DrinkerStatusComponent", 0)
+        sc_player = classes.get("BCS_Drinker_Player", 0)
+        sc_bartender = classes.get("BCS_Drinker_Bartender", 0)
+        sc_drinker = classes.get("BCS_Drinker", 0)
         if not (sc_status and sc_player and sc_bartender and sc_drinker):
             return False
         reader.detect_superstruct_offset(sc_player, sc_drinker, sc_bartender)
-        hits = find_all_status_components(reader, sc_status, sc_player, sc_bartender)
+        hits = find_all_status_components(reader, sc_status, sc_player, sc_bartender, {})
         return any(role == "player" for role, _, _, _ in hits)
     except OSError:
         return False
@@ -542,6 +546,7 @@ def main() -> None:
                 process_name=ship_name,
                 poll_interval_s=float(g1.get("poll_interval_ms", 50)) / 1000.0,
                 rescan_interval_s=float(g1.get("rescan_interval_ms", 1000)) / 1000.0,
+                startup_timeout_s=float(g1.get("startup_timeout_ms", 60000)) / 1000.0,
                 bust_confirm_s=float(g1.get("bust_confirm_ms", 200)) / 1000.0,
                 trigger_delay_s=float(g1.get("trigger_delay_ms", 0)) / 1000.0,
                 wait_for_black_screen=use_black_wait,
@@ -625,6 +630,9 @@ def main() -> None:
             if not loop_enabled:
                 break
             round_idx += 1
+    except (PermissionError, TimeoutError, FileNotFoundError, RuntimeError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
     finally:
         if suspended_ship or suspended_boot:
             resume_game1(suspended_ship, suspended_boot)

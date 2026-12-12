@@ -2,6 +2,15 @@
 
 All notable changes to **Blackout Roulette** will be documented in this file.
 
+## [0.0.2] - 2026-12-12
+
+### Added / Fixed
+- Pure-Python PE64 `.text` signature scanner in `src/ue5_memory.py` (`discover_ue5_rvas_from_pe_bytes`, `scan_memory_for_ue5_rvas`) to automatically locate `GUObjectArray` and `FNamePool` across *Drunken Goddess Reflux* game updates (such as Steam Ver.1.0.1) without hardcoded RVAs.
+- Dynamic `UClass` resolution (`discover_uclasses`, `resolve_required_classes`) resolving all `BCS_*` classes by `FName` directly from `GUObjectArray`, eliminating fragile static class RVAs.
+- Fast-fail `WinError 5` (`Access Denied`) and clear attach error diagnostics in `src/ue5_listener.py` and `src/launcher.py` instead of waiting 60 seconds silently.
+- Expanded Game 1 folder auto-detection in `src/path_resolver.py` (including `"PUKEY GODDESS SHOT"` and 1-level subdirectory probing).
+- Added 4 unit tests covering PE64 signature scanning, shifted dynamic `UClass` resolution, fast-fail `WinError 5`, and folder auto-detection.
+
 ## [0.0.1] - 2026-12-11
 
 ### Added

@@ -762,6 +762,176 @@ class BlackoutRouletteTests(unittest.TestCase):
         self.assertEqual(Path(g1["usna_appdata"]).name, "USNA")
         self.assertEqual(Path(br["user_data_dir"]).name, "Buckshot Roulette")
 
+    def test_pe64_signature_scanner_finds_shifted_ue5_rvas(self) -> None:
+        # Build synthetic PE64 with .text at VA 0x1000 (raw 0x200) and .data at VA 0x2000..0x3000 (raw 0x600)
+        e_lfanew = 0x80
+        opt_size = 0xF0
+        sec_off = e_lfanew + 24 + opt_size
+        text_va, text_raw, text_sz = 0x1000, 0x200, 0x400
+        data_va, data_vsz, data_raw, data_sz = 0x2000, 0x1000, 0x600, 0x200
+
+        pe = bytearray(0x800)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, e_lfanew)
+        pe[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
+        struct.pack_into("<H", pe, e_lfanew + 6, 2)
+        struct.pack_into("<H", pe, e_lfanew + 20, opt_size)
+        struct.pack_into("<8sIIII", pe, sec_off, b".text", text_sz, text_va, text_sz, text_raw)
+        struct.pack_into("<8sIIII", pe, sec_off + 40, b".data", data_vsz, data_va, data_sz, data_raw)
+
+        target_guobj = 0x2200
+        target_fname = 0x2500
+
+        # Emit GUObjectArray::IndexToObject site at text offset 0x20
+        cur = text_raw + 0x20
+        disp_num = target_guobj + 8 - (text_va + (cur - text_raw) + 6)
+        pe[cur : cur + 2] = b"\x3b\x05"
+        struct.pack_into("<i", pe, cur + 2, disp_num)
+        cur += 6
+        pe[cur : cur + 12] = b"\x7d\x1e\x8b\xc8\x0f\xb7\xc0\x48\xc1\xe9\x10\x48"
+        cur += 12
+        pe[cur : cur + 3] = b"\x8d\x14\x40"
+        cur += 3
+        disp_obj = target_guobj - (text_va + (cur - text_raw) + 7)
+        pe[cur : cur + 3] = b"\x48\x8b\x05"
+        struct.pack_into("<i", pe, cur + 3, disp_obj)
+
+        # Emit FNamePool::Get() singleton pattern at text offset 0x100
+        fcur = text_raw + 0x100
+        pe[fcur : fcur + 2] = b"\x74\x09"
+        fcur += 2
+        d_p1 = target_fname - (text_va + (fcur - text_raw) + 7)
+        pe[fcur : fcur + 3] = b"\x48\x8d\x05"
+        struct.pack_into("<i", pe, fcur + 3, d_p1)
+        fcur += 7
+        pe[fcur : fcur + 2] = b"\xeb\x13"
+        fcur += 2
+        d_p2 = target_fname - (text_va + (fcur - text_raw) + 7)
+        pe[fcur : fcur + 3] = b"\x48\x8d\x0d"
+        struct.pack_into("<i", pe, fcur + 3, d_p2)
+        fcur += 7
+        pe[fcur : fcur + 5] = b"\xe8\x00\x00\x00\x00"
+
+        gu_cands, fn_cands = um.discover_ue5_rvas_from_pe_bytes(bytes(pe))
+        self.assertEqual(gu_cands, [target_guobj])
+        self.assertEqual(fn_cands, [target_fname])
+
+    def test_dynamic_uclass_discovery_with_shifted_rvas(self) -> None:
+        base = 0x140000000
+        shifted_guobj = 0x2200
+        shifted_fname = 0x2500
+        block0 = 0x700000
+        objects_ptr = 0x600000
+        chunk0_ptr = 0x610000
+
+        names = [
+            "BlueprintGeneratedClass",
+            "Class",
+            "BCS_DrinkerStatusComponent",
+            "BCS_Drinker_Player",
+            "BCS_Drinker_Bartender",
+            "BCS_Drinker",
+            "BCS_DeathCallWidget",
+        ]
+        block_buf = bytearray(0x400)
+        comp_indices: dict[str, int] = {}
+        cursor = 0x20
+        for name in names:
+            raw = name.encode("ascii")
+            struct.pack_into("<H", block_buf, cursor, len(raw) << 6)
+            block_buf[cursor + 2 : cursor + 2 + len(raw)] = raw
+            comp_indices[name] = cursor // 2
+            cursor = (cursor + 2 + len(raw) + 3) & ~1
+
+        # Build UObjects in chunk0 (24 bytes per FUObjectItem)
+        uclass_addr = 0x800100
+        bp_cls_decoy = 0x800200
+        class_addrs = {
+            "BCS_DrinkerStatusComponent": 0x800300,
+            "BCS_Drinker_Player": 0x800400,
+            "BCS_Drinker_Bartender": 0x800500,
+            "BCS_Drinker": 0x800600,
+            "BCS_DeathCallWidget": 0x800700,
+        }
+        all_objs: list[tuple[int, int, str]] = [
+            (bp_cls_decoy, bp_cls_decoy, "BlueprintGeneratedClass"),
+            (uclass_addr, uclass_addr, "Class"),
+        ] + [(addr, uclass_addr, cname) for cname, addr in class_addrs.items()]
+
+        chunk_buf = bytearray(len(all_objs) * 24)
+        blobs: dict[int, bytes] = {block0: bytes(block_buf)}
+        for idx, (addr, cls_ptr, cname) in enumerate(all_objs):
+            struct.pack_into("<Q", chunk_buf, idx * 24 + 8, addr)
+            hdr = bytearray(32)
+            struct.pack_into("<IiQII", hdr, 8, 0x1, idx, cls_ptr, comp_indices[cname], 0)
+            blobs[addr] = bytes(hdr)
+        blobs[chunk0_ptr] = bytes(chunk_buf)
+
+        blobs[base + shifted_guobj + 8] = struct.pack("<i", len(all_objs))
+        blobs[objects_ptr] = struct.pack("<Q", chunk0_ptr)
+
+        class DynamicMock(_MockReader):
+            discover_uclasses = um.UE5ProcessReader.discover_uclasses
+            resolve_required_classes = um.UE5ProcessReader.resolve_required_classes
+
+        mock = DynamicMock(
+            base=base,
+            mem_u64={
+                base + shifted_guobj: objects_ptr,
+                base + shifted_fname + 0x10: block0,
+            },
+            blobs=blobs,
+        )
+        mock.rva_guobject_array = shifted_guobj
+        mock.rva_fname_pool = um.RVA_FNAMEPOOL  # deliberately wrong until calibrated dynamically
+        mock._fname_pool_candidates = [shifted_fname, um.RVA_FNAMEPOOL]
+        mock.uclass_cache = {}
+
+        resolved = mock.resolve_required_classes(
+            ("BCS_DrinkerStatusComponent", "BCS_Drinker_Player", "BCS_Drinker_Bartender", "BCS_Drinker"),
+            ("BCS_DeathCallWidget",),
+        )
+        self.assertEqual(resolved, class_addrs)
+        self.assertEqual(mock.rva_fname_pool, shifted_fname)
+        self.assertEqual(mock.fname_blocks_offset, 0x10)
+
+    def test_access_denied_fails_fast_without_60s_wait(self) -> None:
+        now_box = [100.0]
+
+        def fake_sleep(dt: float) -> None:
+            now_box[0] += dt
+
+        with (
+            mock.patch.object(ul, "find_pids_by_name", return_value=[4242]),
+            mock.patch.object(ul, "get_module_base", return_value=None),
+            mock.patch.object(ul, "get_module_base_with_error", return_value=(None, 5)),
+            mock.patch.object(ul.time, "monotonic", side_effect=lambda: now_box[0]),
+            mock.patch.object(ul.time, "sleep", side_effect=fake_sleep),
+        ):
+            with self.assertRaises(PermissionError) as ctx:
+                ul.wait_for_player_blackout("FakeGame.exe", startup_timeout_s=60.0, log=lambda _: None)
+
+        self.assertIn("WinError 5", str(ctx.exception))
+        self.assertIn("Administrator", str(ctx.exception))
+        self.assertLess(now_box[0] - 100.0, 5.0)
+
+    def test_path_resolver_discovers_pukey_goddess_shot_variant(self) -> None:
+        import path_resolver as pr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp) / "BlackoutRoulette"
+            fake_root.mkdir()
+            g1_dir = Path(tmp) / "PUKEY GODDESS SHOT"
+            boot_exe = g1_dir / "PUKEY_GODDESS_SHOT_TRICK.exe"
+            ship_exe = g1_dir / "PUKEY_GODDESS_SHOT_TRICK" / "Binaries" / "Win64" / "PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe"
+            ship_exe.parent.mkdir(parents=True)
+            boot_exe.write_bytes(b"MZ")
+            ship_exe.write_bytes(b"MZ")
+
+            found_boot, found_ship = pr.find_drunken_goddess_paths(fake_root)
+            self.assertEqual(found_boot, boot_exe)
+            self.assertEqual(found_ship, ship_exe)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
