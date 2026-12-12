@@ -447,33 +447,36 @@ def wait_for_player_blackout(
         remaining_suppressed: set[int] = set(suppressed_comp_addrs or ())
         seen_death_widgets: set[int] = set()
         last_scan_t = -10.0
+        attached_at = time.monotonic()
+        ever_tracked_components = False
 
         while True:
             live_pids = newest_pids_first(find_pids_by_name(process_name))
             if not live_pids:
-                log(f"[UE5] {process_name} exited normally.")
-                return None
+                if not ever_tracked_components and (time.monotonic() - attached_at) < 15.0:
+                    log("[UE5] Process exited during startup; waiting up to 10s for Steam relaunch...")
+                    relaunch_deadline = time.monotonic() + 10.0
+                    while time.monotonic() < relaunch_deadline:
+                        time.sleep(0.25)
+                        live_pids = newest_pids_first(find_pids_by_name(process_name))
+                        if live_pids:
+                            break
+                if not live_pids:
+                    log(f"[UE5] {process_name} exited normally.")
+                    return None
             if attached_pid not in live_pids:
                 log(f"[UE5] Process PID changed ({attached_pid} -> {live_pids[0]}), re-attaching...")
                 reader.close()
-                new_pid = 0
-                new_base = None
-                for candidate in live_pids:
-                    new_base = get_module_base(candidate, process_name)
-                    if new_base:
-                        new_pid = candidate
-                        break
-                if not new_base:
-                    time.sleep(0.25)
-                    continue
-                reader = UE5ProcessReader(new_pid, new_base)
-                if hasattr(reader, "resolve_runtime_rvas"):
-                    reader.resolve_runtime_rvas()
-                attached_pid = new_pid
-                recal = _calibrate_reader_classes(reader, process_name, log=None)
+                try:
+                    reader, attached_pid = _attach_ue5_reader(process_name, startup_timeout_s=30.0, log=log)
+                except TimeoutError:
+                    log(f"[UE5] {process_name} exited normally.")
+                    return None
+                recal = _calibrate_reader_classes(reader, process_name, log=log)
                 if recal is None:
                     return None
                 sc_status, sc_player, sc_bartender, sc_drinker, sc_death_widget = recal
+                attached_at = time.monotonic()
                 subclass_cache.clear()
                 tracked_comps.clear()
                 trackers.clear()
@@ -509,6 +512,8 @@ def wait_for_player_blackout(
                         if stale not in new_map:
                             trackers.pop(stale, None)
                     tracked_comps = new_map
+                    if new_map:
+                        ever_tracked_components = True
 
                     if monitor_only and sc_death_widget:
                         dw_hits = reader.iter_live_uobjects(

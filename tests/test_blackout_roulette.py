@@ -1075,6 +1075,69 @@ class BlackoutRouletteTests(unittest.TestCase):
             expected = win_exe if pr.IS_WINDOWS else linux_exe
             self.assertEqual(found, expected)
 
+    def test_game_command_sets_steam_appid_and_relaunch_grace_reattaches(self) -> None:
+        cmd, env = launcher._game_command({}, Path("Game.exe"), ["-culture=ru"], 4150720)
+        self.assertEqual(cmd, ["Game.exe", "-culture=ru"])
+        self.assertEqual(env["SteamAppId"], "4150720")
+        self.assertEqual(env["SteamGameId"], "4150720")
+
+        # Simulate SteamAPI_RestartAppIfNecessary closing initial PID (100) for 2s then spawning PID (200)
+        now_box = [0.0]
+        pid_seq = iter([[100], [100], [], [], [], [200], [200]])
+
+        class FakeReader:
+            def __init__(self, pid: int, _base: int) -> None:
+                self.pid = pid
+                self.rva_guobject_array = um.RVA_GUOBJECTARRAY_OBJECTS
+                self.rva_fname_pool = um.RVA_FNAMEPOOL
+                self.discovery_mode = "signature"
+                self.fname_blocks_offset = 0x10
+
+            def resolve_runtime_rvas(self) -> tuple[int, int]:
+                return self.rva_guobject_array, self.rva_fname_pool
+
+            def get_guobject_array_info(self) -> tuple[int, int]:
+                return (0x600000, 6000)
+
+            def resolve_required_classes(self, *_args) -> dict[str, int]:
+                return {
+                    "BCS_DrinkerStatusComponent": 0x10,
+                    "BCS_Drinker_Player": 0x20,
+                    "BCS_Drinker_Bartender": 0x30,
+                    "BCS_Drinker": 0x40,
+                }
+
+            def detect_superstruct_offset(self, *_args) -> int:
+                return 0x40
+
+            def calibrate_drinker_status_offsets(self, *_args) -> dict[str, int]:
+                return dict(um.DEFAULT_DRINKER_STATUS_OFFSETS)
+
+            def close(self) -> None:
+                pass
+
+        attached_pids: list[int] = []
+
+        def make_reader(pid: int, base: int) -> FakeReader:
+            attached_pids.append(pid)
+            return FakeReader(pid, base)
+
+        def fake_sleep(dt: float) -> None:
+            now_box[0] += dt
+
+        with (
+            mock.patch.object(ul, "find_pids_by_name", side_effect=lambda _: next(pid_seq, [])),
+            mock.patch.object(ul, "get_module_base", return_value=0x140000000),
+            mock.patch.object(ul, "UE5ProcessReader", side_effect=make_reader),
+            mock.patch.object(ul, "find_all_status_components", return_value=[]),
+            mock.patch.object(ul.time, "monotonic", side_effect=lambda: now_box[0]),
+            mock.patch.object(ul.time, "sleep", side_effect=fake_sleep),
+        ):
+            res = ul.wait_for_player_blackout("Fake.exe", startup_timeout_s=5.0, log=lambda _: None)
+
+        self.assertIsNone(res)
+        self.assertEqual(attached_pids, [100, 200])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

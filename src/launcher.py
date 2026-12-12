@@ -60,6 +60,9 @@ def _game_command(
 ) -> tuple[list[str], dict[str, str]]:
     """Build a native command on Windows or a Proton command for Wine .exe files on Linux."""
     env = os.environ.copy()
+    if appid:
+        env.setdefault("SteamAppId", str(appid))
+        env.setdefault("SteamGameId", str(appid))
     if extra_env:
         env.update(extra_env)
     exe_path = Path(exe_path)
