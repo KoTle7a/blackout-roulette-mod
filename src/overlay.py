@@ -1,5 +1,7 @@
 """Fullscreen TopMost black transition overlay with fade-in, audio playback, and fade-out."""
 
+from __future__ import annotations
+
 import shutil
 import subprocess
 from pathlib import Path
@@ -12,8 +14,13 @@ except ImportError:
 
 from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QRect, QTimer, Qt, QUrl
 from PyQt6.QtGui import QColor, QGuiApplication, QPalette
-from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtWidgets import QApplication, QWidget
+
+try:
+    from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+except ImportError:
+    QAudioOutput = None  # type: ignore[assignment,misc]
+    QMediaPlayer = None  # type: ignore[assignment,misc]
 
 from platform_compat import (
     IS_LINUX,
@@ -124,6 +131,10 @@ class BlackoutOverlayWindow(QWidget):
                 return
             except Exception:
                 pass
+        if QAudioOutput is None or QMediaPlayer is None:
+            if IS_LINUX:
+                _play_with_system_player(audio_path)
+            return
         try:
             self._audio_out = QAudioOutput(self)
             self._audio_out.setVolume(1.0)
