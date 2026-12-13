@@ -11,6 +11,8 @@ Pass out from drinking in *Drunken Goddess Reflux* → wake up at the table in *
 
 > **Disclaimer:** Unofficial fan-made mod, not affiliated with the developers or publishers of either game. This repository contains **zero copyrighted game code or assets** — all script patches (`src/buckshot_patch/patch_rules.py`), Famm spritesheets, and transition audio are applied/generated locally on your PC from your own legally installed copies of both games on first launch.
 
+https://github.com/user-attachments/assets/d52cb745-d7b6-4b63-9eb2-847ff264dd7e
+
 ## Features / Возможности
 
 - **User-friendly GUI Launcher:** double-click `BlackoutRoulette.bat` on Windows or run `./BlackoutRoulette.sh` on Linux to auto-detect both games, customize your table name and match mode, and start playing.
