@@ -2,7 +2,7 @@
 
 import argparse
 import hashlib
-import shutil
+import os
 import struct
 from pathlib import Path
 
@@ -125,42 +125,53 @@ def build_patched_pck(
             rel_cursor = rel_offset + new_size
 
         out_pck.parent.mkdir(parents=True, exist_ok=True)
-        with out_pck.open("wb") as f_out:
-            f_out.write(b"GDPC")
-            f_out.write(struct.pack("<IIII", fmt_ver, maj, min_, patch))
-            # Clear rel_base flag if unused; file_base is absolute from file start (0)
-            f_out.write(struct.pack("<IQ", flags & ~2, new_file_base))
-            f_out.write(b"\x00" * 64)
-            f_out.write(struct.pack("<I", len(layout)))
+        tmp_pck = out_pck.with_name(out_pck.name + ".tmp")
+        try:
+            with tmp_pck.open("wb") as f_out:
+                f_out.write(b"GDPC")
+                f_out.write(struct.pack("<IIII", fmt_ver, maj, min_, patch))
+                # Clear rel_base flag if unused; file_base is absolute from file start (0)
+                f_out.write(struct.pack("<IQ", flags & ~2, new_file_base))
+                f_out.write(b"\x00" * 64)
+                f_out.write(struct.pack("<I", len(layout)))
 
-            for pad_path, rel_offset, new_size, new_md5, eflags, _ in layout:
-                f_out.write(struct.pack("<I", len(pad_path)))
-                f_out.write(pad_path)
-                f_out.write(struct.pack("<QQ", rel_offset, new_size))
-                f_out.write(new_md5)
-                f_out.write(struct.pack("<I", eflags))
+                for pad_path, rel_offset, new_size, new_md5, eflags, _ in layout:
+                    f_out.write(struct.pack("<I", len(pad_path)))
+                    f_out.write(pad_path)
+                    f_out.write(struct.pack("<QQ", rel_offset, new_size))
+                    f_out.write(new_md5)
+                    f_out.write(struct.pack("<I", eflags))
 
-            pad_gap = new_file_base - f_out.tell()
-            if pad_gap > 0:
-                f_out.write(b"\x00" * pad_gap)
+                pad_gap = new_file_base - f_out.tell()
+                if pad_gap > 0:
+                    f_out.write(b"\x00" * pad_gap)
 
-            for _, rel_offset, new_size, _, _, source_kind in layout:
-                cur_pos = f_out.tell()
-                target_pos = new_file_base + rel_offset
-                if target_pos > cur_pos:
-                    f_out.write(b"\x00" * (target_pos - cur_pos))
-                if source_kind[0] == "bytes":
-                    f_out.write(source_kind[1])
-                else:
-                    _, src_off, src_sz = source_kind
-                    f_src.seek(src_off)
-                    remaining = src_sz
-                    while remaining > 0:
-                        chunk = f_src.read(min(4 * 1024 * 1024, remaining))
-                        if not chunk:
-                            raise EOFError("Unexpected EOF while copying PCK payload")
-                        f_out.write(chunk)
-                        remaining -= len(chunk)
+                for _, rel_offset, new_size, _, _, source_kind in layout:
+                    cur_pos = f_out.tell()
+                    target_pos = new_file_base + rel_offset
+                    if target_pos > cur_pos:
+                        f_out.write(b"\x00" * (target_pos - cur_pos))
+                    if source_kind[0] == "bytes":
+                        f_out.write(source_kind[1])
+                    else:
+                        _, src_off, src_sz = source_kind
+                        f_src.seek(src_off)
+                        remaining = src_sz
+                        while remaining > 0:
+                            chunk = f_src.read(min(4 * 1024 * 1024, remaining))
+                            if not chunk:
+                                raise EOFError("Unexpected EOF while copying PCK payload")
+                            f_out.write(chunk)
+                            remaining -= len(chunk)
+
+            os.replace(tmp_pck, out_pck)
+        except BaseException:
+            try:
+                if tmp_pck.exists():
+                    tmp_pck.unlink()
+            except OSError:
+                pass
+            raise
 
     return {
         "out_pck": str(out_pck),

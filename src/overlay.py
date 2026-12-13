@@ -12,8 +12,8 @@ try:
 except ImportError:
     winsound = None  # type: ignore[assignment]
 
-from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QRect, QTimer, Qt, QUrl
-from PyQt6.QtGui import QColor, QGuiApplication, QPalette
+from PyQt6.QtCore import QEasingCurve, QObject, QPoint, QRect, QTimer, QUrl, QVariantAnimation, Qt
+from PyQt6.QtGui import QColor, QGuiApplication, QPalette, QScreen
 from PyQt6.QtWidgets import QApplication, QWidget
 
 try:
@@ -28,6 +28,7 @@ from platform_compat import (
     find_visible_window_for_pid as _find_visible_window_for_pid,
     minimize_windows_for_pids as _minimize_windows_for_pids,
     process_alive,
+    raise_topmost_fullscreen_window,
     restore_and_focus_window,
     restore_window_for_pids as _restore_window_for_pids,
     window_tools_available,
@@ -89,9 +90,9 @@ def _play_with_system_player(audio_path: Path) -> bool:
 
 
 class BlackoutOverlayWindow(QWidget):
-    """Frameless TopMost black screen covering the virtual desktop with opacity fade."""
+    """Frameless TopMost black screen covering a single display with opacity fade."""
 
-    def __init__(self, bg_hex: str = "#000000") -> None:
+    def __init__(self, bg_hex: str = "#000000", screen: QScreen | None = None) -> None:
         super().__init__()
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -100,26 +101,53 @@ class BlackoutOverlayWindow(QWidget):
             | Qt.WindowType.WindowTransparentForInput
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         pal = self.palette()
         pal.setColor(QPalette.ColorRole.Window, QColor(bg_hex))
         self.setPalette(pal)
         self.setAutoFillBackground(True)
         self.setCursor(Qt.CursorShape.BlankCursor)
 
-        # Cover the whole virtual desktop across all monitors
-        screens = QGuiApplication.screens()
-        if screens:
-            geometry = QRect(screens[0].geometry())
-            for screen in screens[1:]:
-                geometry = geometry.united(screen.geometry())
-            self.setGeometry(geometry)
-        else:
-            self.setGeometry(0, 0, 1920, 1080)
+        self.target_screen: QScreen | None = None
+        self.bound_geometry = QRect()
+        self.bind_to_screen(screen)
 
         self.setWindowOpacity(0.0)
-        self._anim: QPropertyAnimation | None = None
+        self._anim: QVariantAnimation | None = None
         self._player: QMediaPlayer | None = None
         self._audio_out: QAudioOutput | None = None
+
+    def bind_to_screen(self, screen: QScreen | None = None) -> None:
+        """Attach this overlay to a dedicated QScreen to avoid mixed-DPI virtual gaps."""
+        if screen is None:
+            screens = QGuiApplication.screens()
+            screen = screens[0] if screens else None
+        self.target_screen = screen
+        if screen is not None:
+            if hasattr(self, "setScreen"):
+                self.setScreen(screen)
+            geom = QRect(screen.geometry())
+            self.bound_geometry = geom
+            self.setGeometry(geom)
+            handle = self.windowHandle()
+            if handle is not None and hasattr(handle, "setScreen"):
+                handle.setScreen(screen)
+        else:
+            geom = QRect(0, 0, 1920, 1080)
+            self.bound_geometry = geom
+            self.setGeometry(geom)
+
+    def raise_topmost(self) -> None:
+        """Raise above sibling Qt windows and re-assert Win32 HWND_TOPMOST without activating."""
+        self.raise_()
+        if self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            raise_topmost_fullscreen_window(int(self.winId()))
+
+    def show_fullscreen_topmost(self) -> None:
+        """Show fullscreen strictly on target_screen so mixed-DPI monitors never clip."""
+        self.bind_to_screen(self.target_screen)
+        self.showFullScreen()
+        self.raise_topmost()
 
     def play_audio(self, audio_path: Path | None) -> None:
         """Play transition WAV/MP3 asynchronously via QtMultimedia with winsound fallback."""
@@ -152,14 +180,241 @@ class BlackoutOverlayWindow(QWidget):
             if on_finished:
                 on_finished()
             return
-        self._anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._anim = QVariantAnimation(self)
         self._anim.setDuration(duration_ms)
-        self._anim.setStartValue(self.windowOpacity())
-        self._anim.setEndValue(target_opacity)
+        self._anim.setStartValue(float(self.windowOpacity()))
+        self._anim.setEndValue(float(target_opacity))
         self._anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self._anim.valueChanged.connect(lambda v: self.setWindowOpacity(float(v)))
         if on_finished:
             self._anim.finished.connect(on_finished)
         self._anim.start()
+
+
+def _match_screen_for_rect(
+    screens: list[QScreen],
+    rect: tuple[int, int, int, int],
+) -> QScreen | None:
+    """Resolve a monitor/window rect to its matching QScreen across mixed-DPI layouts."""
+    if not screens:
+        return None
+    left, top, right, bottom = rect
+    cx = (left + right) // 2
+    cy = (top + bottom) // 2
+
+    for scr in screens:
+        g = scr.geometry()
+        if g.x() == left and g.y() == top:
+            return scr
+
+    for scr in screens:
+        g = scr.geometry()
+        dpr = float(scr.devicePixelRatio() or 1.0)
+        phys = QRect(g.x(), g.y(), round(g.width() * dpr), round(g.height() * dpr))
+        if phys.contains(cx, cy):
+            return scr
+
+    hit = QGuiApplication.screenAt(QPoint(cx, cy)) if QGuiApplication.instance() is not None else None
+    if hit is not None:
+        return hit
+    for scr in screens:
+        if QRect(scr.geometry()).contains(cx, cy):
+            return scr
+
+    def _dist2(scr: QScreen) -> float:
+        g = scr.geometry()
+        dpr = float(scr.devicePixelRatio() or 1.0)
+        sx = g.x() + (g.width() * dpr) / 2.0
+        sy = g.y() + (g.height() * dpr) / 2.0
+        return (sx - cx) ** 2 + (sy - cy) ** 2
+
+    return min(screens, key=_dist2)
+
+
+def resolve_target_screens(
+    target_monitor_rects: list[tuple[int, int, int, int]] | None = None,
+    target_screen_indices: list[int] | None = None,
+    include_primary_screen: bool = False,
+) -> list[QScreen]:
+    """Return deduplicated QScreens strictly for the game monitor(s), never unrelated displays."""
+    screens = list(QGuiApplication.screens())
+    if not screens:
+        return []
+
+    chosen: list[QScreen] = []
+
+    def _add(scr: QScreen | None) -> None:
+        if scr is not None and not any(existing == scr for existing in chosen):
+            chosen.append(scr)
+
+    for rect in target_monitor_rects or ():
+        _add(_match_screen_for_rect(screens, rect))
+
+    for idx in target_screen_indices or ():
+        if 0 <= int(idx) < len(screens):
+            _add(screens[int(idx)])
+
+    if include_primary_screen or not chosen:
+        _add(QGuiApplication.primaryScreen() or screens[0])
+
+    return chosen
+
+
+class _BlackoutOverlayController(QObject):
+    """Manage fullscreen TopMost overlay windows for the active game display(s) only."""
+
+    def __init__(
+        self,
+        app: QApplication,
+        bg_hex: str = "#000000",
+        target_screens: list[QScreen] | None = None,
+    ) -> None:
+        super().__init__()
+        self._app = app
+        self._bg_hex = bg_hex
+        self._opacity = 0.0
+        self._closed = False
+        self._anim: QVariantAnimation | None = None
+        self.windows: list[BlackoutOverlayWindow] = []
+        self._watched_screens: list[QScreen] = []
+        self._target_screens: list[QScreen] | None = list(target_screens) if target_screens else None
+        self._audio_host: BlackoutOverlayWindow | None = None
+
+        self._app.screenAdded.connect(self._on_screens_changed)
+        self._app.screenRemoved.connect(self._on_screens_changed)
+
+    def _on_screens_changed(self, *_args: object) -> None:
+        if not self._closed:
+            self.sync_screens(force_show=False)
+
+    def _watch_screen(self, screen: QScreen) -> None:
+        if any(s == screen for s in self._watched_screens):
+            return
+        self._watched_screens.append(screen)
+        screen.geometryChanged.connect(self._on_screens_changed)
+        screen.physicalDotsPerInchChanged.connect(self._on_screens_changed)
+
+    def _desired_screens(self) -> list[QScreen | None]:
+        screens = list(QGuiApplication.screens())
+        if not screens:
+            return [None]
+        if self._target_screens:
+            active = [scr for scr in screens if any(t == scr for t in self._target_screens)]
+            if active:
+                return list(active)
+        primary = QGuiApplication.primaryScreen()
+        return [primary if (primary is not None and any(s == primary for s in screens)) else screens[0]]
+
+    def sync_screens(self, force_show: bool = False) -> None:
+        """Create/update one fullscreen overlay window per target QScreen."""
+        if self._closed:
+            return
+        desired = self._desired_screens()
+        for scr in desired:
+            if scr is not None:
+                self._watch_screen(scr)
+
+        remaining = list(self.windows)
+        next_windows: list[BlackoutOverlayWindow] = []
+        for scr in desired:
+            match_idx = next(
+                (i for i, w in enumerate(remaining) if w.target_screen == scr),
+                None,
+            )
+            if match_idx is not None:
+                win = remaining.pop(match_idx)
+                geom_changed = scr is not None and win.bound_geometry != QRect(scr.geometry())
+                if force_show or geom_changed:
+                    win.bind_to_screen(scr)
+                need_show = force_show or geom_changed
+            else:
+                win = BlackoutOverlayWindow(bg_hex=self._bg_hex, screen=scr)
+                need_show = True
+            win.setWindowOpacity(self._opacity)
+            next_windows.append(win)
+            if need_show:
+                win.show_fullscreen_topmost()
+
+        for stale in remaining:
+            stale.hide()
+            stale.close()
+            stale.deleteLater()
+
+        self.windows = next_windows
+        if self._audio_host is None and self.windows:
+            self._audio_host = self.windows[0]
+
+    def show_all(self) -> None:
+        self.sync_screens(force_show=True)
+        self.raise_all()
+
+    def raise_all(self) -> None:
+        for win in self.windows:
+            win.raise_topmost()
+
+    def set_opacity(self, value: float) -> None:
+        self._opacity = max(0.0, min(1.0, float(value)))
+        for win in self.windows:
+            win.setWindowOpacity(self._opacity)
+
+    def play_audio(self, audio_path: Path | None) -> None:
+        if not self.windows:
+            self.sync_screens(force_show=False)
+        if self._audio_host is not None:
+            self._audio_host.play_audio(audio_path)
+
+    def fade_to(self, target_opacity: float, duration_ms: int, on_finished: Callable[[], None] | None = None) -> None:
+        if self._anim is not None:
+            self._anim.stop()
+            self._anim = None
+        if duration_ms <= 0:
+            self.set_opacity(target_opacity)
+            if on_finished:
+                on_finished()
+            return
+        anim = QVariantAnimation(self)
+        anim.setDuration(duration_ms)
+        anim.setStartValue(float(self._opacity))
+        anim.setEndValue(float(target_opacity))
+        anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        anim.valueChanged.connect(lambda v: self.set_opacity(float(v)))
+        if on_finished:
+            anim.finished.connect(on_finished)
+        self._anim = anim
+        anim.start()
+
+    def close_all(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._anim is not None:
+            self._anim.stop()
+            self._anim = None
+        for sig, slot in (
+            (self._app.screenAdded, self._on_screens_changed),
+            (self._app.screenRemoved, self._on_screens_changed),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+        for scr in self._watched_screens:
+            try:
+                sigs = (scr.geometryChanged, scr.physicalDotsPerInchChanged)
+            except RuntimeError:
+                continue
+            for sig in sigs:
+                try:
+                    sig.disconnect(self._on_screens_changed)
+                except (TypeError, RuntimeError):
+                    pass
+        self._watched_screens.clear()
+        for win in self.windows:
+            win.hide()
+            win.close()
+            win.deleteLater()
+        self.windows.clear()
+        self._audio_host = None
 
 
 def run_transition_overlay(
@@ -174,14 +429,22 @@ def run_transition_overlay(
     target_pid_getter: Callable[[], int | None] | None = None,
     require_non_minimized: bool = False,
     ready_check: Callable[[], bool] | None = None,
+    target_monitor_rects: list[tuple[int, int, int, int]] | None = None,
+    target_screen_indices: list[int] | None = None,
+    include_primary_screen: bool = False,
 ) -> None:
-    """Show black overlay, invoke handoff when opaque, wait for target window, then fade out."""
+    """Show black overlay on involved display(s), invoke handoff when opaque, wait for target window, then fade out."""
     app = QApplication.instance() or QApplication([])
-    overlay = BlackoutOverlayWindow(bg_hex=bg_hex)
-    overlay.showFullScreen()
-    overlay.raise_()
+    target_screens = resolve_target_screens(
+        target_monitor_rects=target_monitor_rects,
+        target_screen_indices=target_screen_indices,
+        include_primary_screen=include_primary_screen,
+    )
+    overlay = _BlackoutOverlayController(app=app, bg_hex=bg_hex, target_screens=target_screens)
+    overlay.show_all()
     overlay.play_audio(audio_file)
 
+    callback_error: list[BaseException] = []
     state = {
         "target_pid": None,
         "min_hold_done": False,
@@ -214,20 +477,22 @@ def run_transition_overlay(
                 state["target_pid"]
             )
         restore_and_focus_window(hwnd)
+        overlay.raise_all()
 
         def _finish_fade() -> None:
-            overlay.hide()
-            overlay.close()
-            overlay.deleteLater()
+            overlay.close_all()
             app.quit()
 
         overlay.fade_to(0.0, fade_out_ms, on_finished=_finish_fade)
 
     poll_timer = QTimer()
-    poll_timer.setInterval(100)
+    poll_timer.setInterval(50)
 
     def poll_target_window() -> None:
-        state["elapsed_wait_ms"] += 100
+        state["elapsed_wait_ms"] += 50
+        if not state["fading_out"]:
+            overlay.sync_screens(force_show=False)
+            overlay.raise_all()
         if not state["window_ready"]:
             if _resolve_target_hwnd():
                 if ready_check is None or ready_check():
@@ -249,7 +514,16 @@ def run_transition_overlay(
     poll_timer.timeout.connect(poll_target_window)
 
     def after_fade_in() -> None:
-        state["target_pid"] = on_blackout_reached()
+        try:
+            state["target_pid"] = on_blackout_reached()
+        except BaseException as exc:
+            callback_error.append(exc)
+            poll_timer.stop()
+            overlay.close_all()
+            app.quit()
+            return
+        overlay.sync_screens(force_show=False)
+        overlay.raise_all()
         QTimer.singleShot(hold_min_ms, _mark_min_hold)
         poll_timer.start()
 
@@ -259,6 +533,8 @@ def run_transition_overlay(
 
     overlay.fade_to(1.0, fade_in_ms, on_finished=after_fade_in)
     app.exec()
+    if callback_error:
+        raise callback_error[0]
 
 
 if __name__ == "__main__":

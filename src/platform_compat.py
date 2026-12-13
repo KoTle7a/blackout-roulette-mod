@@ -52,23 +52,72 @@ if IS_WINDOWS and hasattr(ctypes, "WinDLL"):
     user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
     user32.PostMessageW.restype = wt.BOOL
 
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.DWORD),
+            ("rcMonitor", wt.RECT),
+            ("rcWork", wt.RECT),
+            ("dwFlags", wt.DWORD),
+        ]
+
+    class _WINDOWPLACEMENT(ctypes.Structure):
+        _fields_ = [
+            ("length", wt.UINT),
+            ("flags", wt.UINT),
+            ("showCmd", wt.UINT),
+            ("ptMinPosition", wt.POINT),
+            ("ptMaxPosition", wt.POINT),
+            ("rcNormalPosition", wt.RECT),
+        ]
+
+    user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+    user32.GetWindowRect.restype = wt.BOOL
+    user32.GetWindowPlacement.argtypes = [wt.HWND, ctypes.POINTER(_WINDOWPLACEMENT)]
+    user32.GetWindowPlacement.restype = wt.BOOL
+    user32.SetWindowPos.argtypes = [
+        wt.HWND,
+        wt.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wt.UINT,
+    ]
+    user32.SetWindowPos.restype = wt.BOOL
+    user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+    user32.MonitorFromWindow.restype = wt.HMONITOR
+    user32.MonitorFromRect.argtypes = [ctypes.POINTER(wt.RECT), wt.DWORD]
+    user32.MonitorFromRect.restype = wt.HMONITOR
+    user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+    user32.GetMonitorInfoW.restype = wt.BOOL
+else:
+    _MONITORINFO = None  # type: ignore[assignment,misc]
+    _WINDOWPLACEMENT = None  # type: ignore[assignment,misc]
+
 SW_MINIMIZE = 6
 SW_RESTORE = 9
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 VK_RETURN = 0x0D
+_HWND_TOPMOST = wt.HWND(-1) if (IS_WINDOWS and wt is not None) else None
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
+_MONITOR_DEFAULTTONEAREST = 0x00000002
 
 
 def _win_find_window(pid: int, title_substring: str, ignore_minimized: bool) -> int | None:
-    if user32 is None:
+    if user32 is None or wt is None:
         return None
-    matched_hwnd: list[int] = []
+    primary_hwnd: list[int] = []
+    fallback_hwnd: list[int] = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     def _cb(hwnd: int, _lparam: int) -> bool:
         if not user32.IsWindowVisible(hwnd):
             return True
-        if ignore_minimized and user32.IsIconic(hwnd):
+        is_iconic = bool(user32.IsIconic(hwnd))
+        if ignore_minimized and is_iconic:
             return True
         win_pid = wt.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
@@ -82,11 +131,55 @@ def _win_find_window(pid: int, title_substring: str, ignore_minimized: bool) -> 
             user32.GetWindowTextW(hwnd, buf, n + 1)
             if title_substring.lower() not in buf.value.lower():
                 return True
-        matched_hwnd.append(hwnd)
-        return False
+        if is_iconic:
+            primary_hwnd.append(hwnd)
+            return False
+        rect = wt.RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            if (rect.right - rect.left) >= 64 and (rect.bottom - rect.top) >= 64:
+                primary_hwnd.append(hwnd)
+                return False
+        if not fallback_hwnd:
+            fallback_hwnd.append(hwnd)
+        return True
 
     user32.EnumWindows(_cb, 0)
-    return matched_hwnd[0] if matched_hwnd else None
+    if primary_hwnd:
+        return primary_hwnd[0]
+    return fallback_hwnd[0] if fallback_hwnd else None
+
+
+def get_window_rect(hwnd: int | None) -> tuple[int, int, int, int] | None:
+    """Return physical (left, top, right, bottom) bounds for a non-minimized game window."""
+    if not hwnd:
+        return None
+    if IS_WINDOWS and user32 is not None and wt is not None:
+        try:
+            hwnd_arg = int(hwnd)
+            if not user32.IsWindowVisible(hwnd_arg) or user32.IsIconic(hwnd_arg):
+                return None
+            rect = wt.RECT()
+            if user32.GetWindowRect(hwnd_arg, ctypes.byref(rect)):
+                if (rect.right - rect.left) >= 64 and (rect.bottom - rect.top) >= 64:
+                    return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        except Exception:
+            pass
+        return None
+    if IS_LINUX and _xdotool_available():
+        out = _run_quiet(["xdotool", "getwindowgeometry", "--shell", str(int(hwnd))])
+        if out:
+            vals: dict[str, int] = {}
+            for line in out.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    try:
+                        vals[k.strip().upper()] = int(v.strip())
+                    except ValueError:
+                        pass
+            if all(k in vals for k in ("X", "Y", "WIDTH", "HEIGHT")):
+                if vals["WIDTH"] >= 64 and vals["HEIGHT"] >= 64:
+                    return (vals["X"], vals["Y"], vals["X"] + vals["WIDTH"], vals["Y"] + vals["HEIGHT"])
+    return None
 
 
 
@@ -250,6 +343,86 @@ def restore_window_for_pids(pids: list[int], title_substring: str = "") -> int |
             restore_and_focus_window(hwnd)
             return hwnd
     return None
+
+
+def get_window_monitor_rect(hwnd: int | None) -> tuple[int, int, int, int] | None:
+    """Return physical (left, top, right, bottom) bounds of the monitor hosting hwnd."""
+    if not hwnd:
+        return None
+    if IS_WINDOWS and user32 is not None and wt is not None and _MONITORINFO is not None:
+        try:
+            hwnd_arg = int(hwnd)
+            hmon = None
+            if user32.IsIconic(hwnd_arg) and _WINDOWPLACEMENT is not None:
+                wp = _WINDOWPLACEMENT()
+                wp.length = ctypes.sizeof(_WINDOWPLACEMENT)
+                if user32.GetWindowPlacement(hwnd_arg, ctypes.byref(wp)):
+                    hmon = user32.MonitorFromRect(ctypes.byref(wp.rcNormalPosition), _MONITOR_DEFAULTTONEAREST)
+            if not hmon:
+                hmon = user32.MonitorFromWindow(hwnd_arg, _MONITOR_DEFAULTTONEAREST)
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                mon = mi.rcMonitor
+                return (int(mon.left), int(mon.top), int(mon.right), int(mon.bottom))
+        except Exception:
+            pass
+        return None
+    if IS_LINUX and _xdotool_available():
+        out = _run_quiet(["xdotool", "getwindowgeometry", "--shell", str(int(hwnd))])
+        if out:
+            vals: dict[str, int] = {}
+            for line in out.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    try:
+                        vals[k.strip().upper()] = int(v.strip())
+                    except ValueError:
+                        pass
+            if all(k in vals for k in ("X", "Y", "WIDTH", "HEIGHT")):
+                return (vals["X"], vals["Y"], vals["X"] + vals["WIDTH"], vals["Y"] + vals["HEIGHT"])
+    return None
+
+
+def raise_topmost_fullscreen_window(hwnd: int | None) -> None:
+    """Keep a native overlay window HWND_TOPMOST and matched to its monitor's physical bounds."""
+    if not IS_WINDOWS or user32 is None or wt is None or _MONITORINFO is None or not hwnd:
+        return
+    try:
+        hwnd_arg = int(hwnd)
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        hmon = user32.MonitorFromWindow(hwnd_arg, _MONITOR_DEFAULTTONEAREST)
+        cur = wt.RECT()
+        if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)) and user32.GetWindowRect(hwnd_arg, ctypes.byref(cur)):
+            mon = mi.rcMonitor
+            if (
+                cur.left != mon.left
+                or cur.top != mon.top
+                or cur.right != mon.right
+                or cur.bottom != mon.bottom
+            ):
+                user32.SetWindowPos(
+                    hwnd_arg,
+                    _HWND_TOPMOST,
+                    mon.left,
+                    mon.top,
+                    mon.right - mon.left,
+                    mon.bottom - mon.top,
+                    _SWP_NOACTIVATE,
+                )
+                return
+        user32.SetWindowPos(
+            hwnd_arg,
+            _HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+        )
+    except Exception:
+        pass
 
 
 def send_enter_key(hwnd: int | None) -> bool:

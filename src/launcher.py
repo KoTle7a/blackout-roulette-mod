@@ -18,6 +18,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from overlay import (
+    find_target_window,
     find_visible_window_for_pid,
     minimize_windows_for_pids,
     restore_window_for_pids,
@@ -35,6 +36,7 @@ from platform_compat import (
     IS_LINUX,
     IS_WINDOWS,
     game_visible_path,
+    get_window_monitor_rect,
     send_enter_key,
 )
 from pck_patcher import build_patched_pck
@@ -178,9 +180,15 @@ def ensure_patched_pck(cfg: dict, force_rebuild: bool = False) -> Path:
     br = cfg["games"]["buckshot_roulette"]
     pck_path = _resolve_root_path(br["patched_pck_path"])
     rules_file = SRC_DIR / "buckshot_patch" / "patch_rules.py"
+    patcher_file = TOOLS_DIR / "pck_patcher.py"
+    exe_file = Path(str(br.get("exe_path", "")))
     stale = False
-    if pck_path.is_file() and rules_file.is_file():
-        stale = rules_file.stat().st_mtime > pck_path.stat().st_mtime
+    if pck_path.is_file():
+        pck_mtime = pck_path.stat().st_mtime
+        for dep in (rules_file, patcher_file, exe_file):
+            if dep.is_file() and dep.stat().st_mtime > pck_mtime:
+                stale = True
+                break
     if force_rebuild or not pck_path.exists() or stale:
         print(f"[Setup] Building patched Buckshot PCK -> {pck_path} ...")
         text_patchers = {res_path: apply_script_patches for res_path in PATCH_RULES}
@@ -204,9 +212,7 @@ def ensure_fam_sprites(cfg: dict, force_rebuild: bool = False) -> Path:
 
 def ensure_transition_audio(cfg: dict) -> Path:
     """Build assets/transition.wav if it does not yet exist."""
-    audio_path = Path(cfg["transition"]["audio_file"])
-    if not audio_path.is_absolute():
-        audio_path = ROOT_DIR / audio_path
+    audio_path = _resolve_root_path(cfg["transition"]["audio_file"])
     if not audio_path.exists():
         from build_transition_audio import build_transition_wav
         print(f"[Setup] Building transition audio -> {audio_path} ...")
@@ -276,7 +282,7 @@ def launch_buckshot_process(
     native = not (IS_LINUX and exe_path.suffix.lower() == ".exe")
     extra_env = {
         "BLACKOUT_ROULETTE": "1",
-        "BLACKOUT_PLAYER_NAME": str(br.get("player_name", "NICKNAME")),
+        "BLACKOUT_PLAYER_NAME": str(br.get("player_name", "PLAYER")),
         "BLACKOUT_START_BATCH": str(br.get("start_batch", 0)),
         "BLACKOUT_FAM_DIR": game_visible_path(ROOT_DIR / "assets" / "fam_dealer", native),
         "BLACKOUT_FAM_VOICE_DIR": game_visible_path(
@@ -284,8 +290,13 @@ def launch_buckshot_process(
         ),
         "BLACKOUT_FAM_WHITE_GLOVES": "1" if br.get("fam_white_gloves", True) else "0",
         "BLACKOUT_FAM_LINES": "1" if br.get("fam_lines", True) else "0",
+        "BLACKOUT_FAM_ATMOSPHERE": "1" if br.get("fam_atmosphere", True) else "0",
         "BLACKOUT_SINGLE_ROUND": "1" if br.get("single_round_roulette", False) else "0",
     }
+    if br.get("fam_brightness") is not None:
+        extra_env["BLACKOUT_FAM_BRIGHTNESS"] = str(br["fam_brightness"])
+    if br.get("fam_saturation") is not None:
+        extra_env["BLACKOUT_FAM_SATURATION"] = str(br["fam_saturation"])
     lang = str(cfg.get("language", "")).strip().lower()
     if lang in ("ru", "en"):
         extra_env["BLACKOUT_LANGUAGE"] = lang.upper()
@@ -295,13 +306,31 @@ def launch_buckshot_process(
             result_file.unlink()
         extra_env["BLACKOUT_RESULT_FILE"] = game_visible_path(result_file, native)
 
-    args = [
-        "--fullscreen",
-        "--main-pack",
-        game_visible_path(pck_path, native),
-        "--",
-        "--blackout-crossover",
-    ]
+    visible_pck = game_visible_path(pck_path, native)
+    raw_args = br.get("launch_args")
+    if isinstance(raw_args, list) and raw_args:
+        args = [str(a) for a in raw_args]
+        if "--main-pack" in args:
+            mp_idx = args.index("--main-pack")
+            if mp_idx + 1 < len(args):
+                args[mp_idx + 1] = visible_pck
+            else:
+                args.append(visible_pck)
+        else:
+            insert_at = args.index("--") if "--" in args else len(args)
+            args[insert_at:insert_at] = ["--main-pack", visible_pck]
+        if "--blackout-crossover" not in args:
+            if "--" not in args:
+                args.append("--")
+            args.append("--blackout-crossover")
+    else:
+        args = [
+            "--fullscreen",
+            "--main-pack",
+            visible_pck,
+            "--",
+            "--blackout-crossover",
+        ]
     cmd, env = _game_command(
         cfg,
         exe_path,
@@ -387,6 +416,61 @@ def start_game1(cfg: dict) -> int:
     return proc.pid
 
 
+def _extract_godot_screen_index(launch_args: object) -> int | None:
+    """Return explicit Godot --screen N index from config launch_args if specified."""
+    if not isinstance(launch_args, list):
+        return None
+    items = [str(x) for x in launch_args]
+    for i, item in enumerate(items):
+        if item == "--screen" and i + 1 < len(items):
+            try:
+                return int(items[i + 1])
+            except ValueError:
+                return None
+        if item.startswith("--screen="):
+            try:
+                return int(item.split("=", 1)[1])
+            except ValueError:
+                return None
+    return None
+
+
+def _find_game1_monitor_rect(
+    cfg: dict,
+    ship_pids: list[int] | None = None,
+    boot_pids: list[int] | None = None,
+) -> tuple[int, int, int, int] | None:
+    """Resolve physical monitor bounds for Game 1's window (active or minimized)."""
+    g1 = cfg["games"]["drunken_goddess_reflux"]
+    ship_name = g1["process_name"]
+    boot_name = Path(g1["launcher_exe"]).name
+    pids = list(ship_pids or []) + newest_pids_first(find_pids_by_name(ship_name)) + list(boot_pids or []) + find_pids_by_name(boot_name)
+    dedup: list[int] = []
+    for pid in pids:
+        if pid and pid not in dedup:
+            dedup.append(pid)
+    hwnd = find_target_window(dedup, "", require_non_minimized=True) or find_target_window(
+        dedup, "", require_non_minimized=False
+    )
+    return get_window_monitor_rect(hwnd)
+
+
+def _find_buckshot_monitor_rect(
+    cfg: dict,
+    buckshot_proc: subprocess.Popen | None = None,
+) -> tuple[int, int, int, int] | None:
+    """Resolve physical monitor bounds for Buckshot Roulette's live window."""
+    br = cfg["games"]["buckshot_roulette"]
+    pids: list[int] = []
+    if buckshot_proc is not None and buckshot_proc.poll() is None:
+        pids.append(buckshot_proc.pid)
+    for pid in find_pids_by_name(br["process_name"]):
+        if pid not in pids:
+            pids.append(pid)
+    hwnd = find_target_window(pids, "Buckshot", require_non_minimized=False)
+    return get_window_monitor_rect(hwnd)
+
+
 def run_crossover_transition(
     cfg: dict,
     pck_path: Path,
@@ -394,13 +478,22 @@ def run_crossover_transition(
     fade_in_ms_override: int | None = None,
     result_file: Path | None = None,
     handle_game1: bool = True,
-) -> tuple[subprocess.Popen | None, tuple[list[int], list[int]]]:
-    """Display black TopMost screen + audio, suspend/close Game 1, launch Game 2, then fade out."""
+) -> tuple[subprocess.Popen | None, tuple[list[int], list[int]], tuple[int, int, int, int] | None]:
+    """Display black TopMost screen + audio on game display(s), suspend/close Game 1, launch Game 2, then fade out."""
     tr = cfg["transition"]
     g1 = cfg["games"]["drunken_goddess_reflux"]
+    br = cfg["games"]["buckshot_roulette"]
     suspend_mode = bool(g1.get("suspend_on_crossover", True))
     launched: list[subprocess.Popen] = []
     suspended_holder: list[tuple[list[int], list[int]]] = [([], [])]
+
+    g1_rect = _find_game1_monitor_rect(cfg) if handle_game1 else None
+    target_rects = [g1_rect] if g1_rect is not None else []
+    screen_idx = _extract_godot_screen_index(br.get("launch_args"))
+    target_indices = [screen_idx] if screen_idx is not None else []
+    raw_args = br.get("launch_args")
+    has_explicit_fullscreen = not isinstance(raw_args, list) or "--fullscreen" in [str(a) for a in raw_args]
+    include_primary = (not target_indices) and (g1_rect is None or has_explicit_fullscreen)
 
     def on_blackout() -> int | None:
         if handle_game1:
@@ -421,8 +514,11 @@ def run_crossover_transition(
         max_wait_ms=int(tr.get("max_wait_second_game_ms", 15000)),
         on_blackout_reached=on_blackout,
         target_window_title="Buckshot",
+        target_monitor_rects=target_rects,
+        target_screen_indices=target_indices,
+        include_primary_screen=include_primary,
     )
-    return (launched[0] if launched else None), suspended_holder[0]
+    return (launched[0] if launched else None), suspended_holder[0], g1_rect
 
 
 def wait_for_buckshot_result(
@@ -448,7 +544,7 @@ def wait_for_buckshot_result(
     return _read_and_clear_result(result_file)
 
 
-def _player_component_live(ship_name: str) -> bool:
+def _player_component_live(ship_name: str, state: dict | None = None) -> bool:
     """Return True if Game 1 has loaded into gameplay with a live [PLAYER] status component."""
     pids = newest_pids_first(find_pids_by_name(ship_name))
     if not pids:
@@ -462,29 +558,68 @@ def _player_component_live(ship_name: str) -> bool:
             break
     if not base:
         return False
-    reader: UE5ProcessReader | None = None
+
+    reader: UE5ProcessReader | None = state.get("reader") if state is not None else None
+    if reader is not None and state is not None and state.get("pid") != pid:
+        try:
+            reader.close()
+        except Exception:
+            pass
+        reader = None
+        state.clear()
+
+    own_reader = state is None
     try:
-        reader = UE5ProcessReader(pid, base)
-        reader.resolve_runtime_rvas()
+        if reader is None:
+            reader = UE5ProcessReader(pid, base)
+            reader.resolve_runtime_rvas()
+            if state is not None:
+                state["pid"] = pid
+                state["reader"] = reader
+                state["classes"] = {}
+                state["super_ready"] = False
+                state["subclass_cache"] = {}
+
         _ptr, num_el = reader.get_guobject_array_info()
         if num_el < 5000:
             return False
-        classes = reader.resolve_required_classes(
-            ("BCS_DrinkerStatusComponent", "BCS_Drinker_Player", "BCS_Drinker_Bartender", "BCS_Drinker"),
-        )
-        sc_status = classes.get("BCS_DrinkerStatusComponent", 0)
-        sc_player = classes.get("BCS_Drinker_Player", 0)
-        sc_bartender = classes.get("BCS_Drinker_Bartender", 0)
-        sc_drinker = classes.get("BCS_Drinker", 0)
-        if not (sc_status and sc_player and sc_bartender and sc_drinker):
-            return False
-        reader.detect_superstruct_offset(sc_player, sc_drinker, sc_bartender)
-        hits = find_all_status_components(reader, sc_status, sc_player, sc_bartender, {})
+
+        classes = state["classes"] if state is not None else {}
+        if not classes:
+            resolved = reader.resolve_required_classes(
+                ("BCS_DrinkerStatusComponent", "BCS_Drinker_Player", "BCS_Drinker_Bartender", "BCS_Drinker"),
+            )
+            if not (
+                resolved.get("BCS_DrinkerStatusComponent")
+                and resolved.get("BCS_Drinker_Player")
+                and resolved.get("BCS_Drinker_Bartender")
+                and resolved.get("BCS_Drinker")
+            ):
+                return False
+            classes.update(resolved)
+
+        sc_status = classes["BCS_DrinkerStatusComponent"]
+        sc_player = classes["BCS_Drinker_Player"]
+        sc_bartender = classes["BCS_Drinker_Bartender"]
+        sc_drinker = classes["BCS_Drinker"]
+        if state is None or not state.get("super_ready"):
+            reader.detect_superstruct_offset(sc_player, sc_drinker, sc_bartender)
+            if state is not None:
+                state["super_ready"] = True
+
+        sub_cache = state["subclass_cache"] if state is not None else {}
+        hits = find_all_status_components(reader, sc_status, sc_player, sc_bartender, sub_cache)
         return any(role == "player" for role, _, _, _ in hits)
     except OSError:
+        if state is not None and state.get("reader") is not None:
+            try:
+                state["reader"].close()
+            except Exception:
+                pass
+            state.clear()
         return False
     finally:
-        if reader is not None:
+        if own_reader and reader is not None:
             reader.close()
 
 
@@ -493,10 +628,11 @@ def _auto_continue_game1_worker(ship_name: str, done_flag: list[bool], timeout_s
     deadline = time.monotonic() + timeout_s
     menu_ready_at: float | None = None
     last_enter_at = 0.0
+    probe_state: dict = {}
 
     try:
         while time.monotonic() < deadline:
-            if _player_component_live(ship_name):
+            if _player_component_live(ship_name, state=probe_state):
                 return
             pids = newest_pids_first(find_pids_by_name(ship_name))
             if pids:
@@ -510,6 +646,11 @@ def _auto_continue_game1_worker(ship_name: str, done_flag: list[bool], timeout_s
                         last_enter_at = now
             time.sleep(0.25)
     finally:
+        if probe_state.get("reader") is not None:
+            try:
+                probe_state["reader"].close()
+            except Exception:
+                pass
         done_flag[0] = True
 
 
@@ -518,11 +659,22 @@ def run_return_to_game1_transition(
     on_blackout_action,
     max_wait_ms_override: int | None = None,
     ready_check=None,
+    buckshot_proc: subprocess.Popen | None = None,
+    game1_monitor_rect: tuple[int, int, int, int] | None = None,
+    suspended_pids: tuple[list[int], list[int]] | None = None,
 ) -> None:
-    """Raise opaque black overlay over Buckshot first, swap/resume Game 1 underneath, then fade out."""
+    """Raise opaque black overlay over Buckshot/Game 1 display(s), swap/resume Game 1 underneath, then fade out."""
     tr = cfg["transition"]
     g1 = cfg["games"]["drunken_goddess_reflux"]
     ship_name = g1["process_name"]
+    ship_pids, boot_pids = suspended_pids or ([], [])
+    target_rects: list[tuple[int, int, int, int]] = []
+    br_rect = _find_buckshot_monitor_rect(cfg, buckshot_proc=buckshot_proc)
+    if br_rect is not None:
+        target_rects.append(br_rect)
+    g1_rect = _find_game1_monitor_rect(cfg, ship_pids=ship_pids, boot_pids=boot_pids) or game1_monitor_rect
+    if g1_rect is not None and g1_rect not in target_rects:
+        target_rects.append(g1_rect)
     max_wait = (
         max_wait_ms_override
         if max_wait_ms_override is not None
@@ -540,6 +692,8 @@ def run_return_to_game1_transition(
         target_pid_getter=lambda: (find_pids_by_name(ship_name) or [None])[0],
         require_non_minimized=True,
         ready_check=ready_check,
+        target_monitor_rects=target_rects,
+        include_primary_screen=(not target_rects),
     )
 
 
@@ -561,6 +715,7 @@ def main() -> None:
     parser.add_argument("--config", default=str(ROOT_DIR / "config.json"))
     parser.add_argument("--rebuild-pck", action="store_true", help="Force rebuild mods/buckshot_blackout.pck")
     parser.add_argument("--rebuild-sprites", action="store_true", help="Force re-extract assets/fam_dealer spritesheets")
+    parser.add_argument("--rebuild-only", action="store_true", help="Rebuild patch/sprites/audio and exit without launching games")
     parser.add_argument("--attach", action="store_true", help="Attach to already-running Game 1 instead of launching it")
     parser.add_argument("--monitor-only", action="store_true", help="Print live alcohol/busted values without triggering")
     parser.add_argument("--test-transition", action="store_true", help="Skip Game 1 and test overlay + audio + Buckshot directly")
@@ -573,6 +728,10 @@ def main() -> None:
     pck_path = ensure_patched_pck(cfg, force_rebuild=args.rebuild_pck)
     ensure_fam_sprites(cfg, force_rebuild=args.rebuild_sprites)
     audio_path = ensure_transition_audio(cfg)
+
+    if args.rebuild_only:
+        print("[Setup] Rebuild complete.")
+        return
 
     if args.test_transition:
         run_crossover_transition(cfg, pck_path, audio_path, result_file=None, handle_game1=False)
@@ -623,7 +782,7 @@ def main() -> None:
             if snap is None:
                 break
 
-            buckshot_proc, (suspended_ship, suspended_boot) = run_crossover_transition(
+            buckshot_proc, (suspended_ship, suspended_boot), g1_rect = run_crossover_transition(
                 cfg,
                 pck_path,
                 audio_path,
@@ -653,7 +812,14 @@ def main() -> None:
                     return pid
 
                 print("[Orchestrator] Returning directly to frozen defeat moment in Game 1...")
-                run_return_to_game1_transition(cfg, _return_on_lose, max_wait_ms_override=5000)
+                run_return_to_game1_transition(
+                    cfg,
+                    _return_on_lose,
+                    max_wait_ms_override=5000,
+                    buckshot_proc=buckshot_proc,
+                    game1_monitor_rect=g1_rect,
+                    suspended_pids=(suspended_ship, suspended_boot),
+                )
             else:
                 suppressed_comps = set()
                 continue_done = [False]
@@ -686,6 +852,9 @@ def main() -> None:
                     cfg,
                     _return_on_win,
                     ready_check=lambda: continue_done[0],
+                    buckshot_proc=buckshot_proc,
+                    game1_monitor_rect=g1_rect,
+                    suspended_pids=(suspended_ship, suspended_boot),
                 )
 
             if not loop_enabled:

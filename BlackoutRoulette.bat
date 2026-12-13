@@ -3,15 +3,15 @@ cd /d "%~dp0"
 
 set "PY_CMD="
 where py >nul 2>nul
-if %errorlevel%==0 (
-    py -c "import sys" >nul 2>nul
-    if %errorlevel%==0 set "PY_CMD=py"
+if not errorlevel 1 (
+    py -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
+    if not errorlevel 1 set "PY_CMD=py"
 )
 if "%PY_CMD%"=="" (
     where python >nul 2>nul
-    if %errorlevel%==0 (
-        python -c "import sys" >nul 2>nul
-        if %errorlevel%==0 set "PY_CMD=python"
+    if not errorlevel 1 (
+        python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
+        if not errorlevel 1 set "PY_CMD=python"
     )
 )
 if "%PY_CMD%"=="" (

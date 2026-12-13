@@ -649,6 +649,15 @@ class BlackoutRouletteTests(unittest.TestCase):
         self.assertIn("blackout_fam_bags", dealer_gd)
         self.assertIn("_pick_fam_line", dealer_gd)
         self.assertIn("_replace_dealer_name_everywhere", dealer_gd)
+        self.assertIn("_create_fam_atmosphere_material", dealer_gd)
+        self.assertIn("blackout_fam_mat", dealer_gd)
+        self.assertIn("blackout_fam_light", dealer_gd)
+        self.assertIn("fract(UV * vec2(4.0, 4.0))", dealer_gd)
+        self.assertIn('set_shader_parameter("tex_albedo"', dealer_gd)
+        self.assertIn("BLACKOUT_FAM_ATMOSPHERE", dealer_gd)
+        self.assertIn("sat_boost", dealer_gd)
+        self.assertIn("depth_dim", dealer_gd)
+        self.assertIn("MODELVIEW_NORMAL_MATRIX", dealer_gd)
         self.assertIn('"ФАММ"', dealer_gd)
         self.assertIn('"FAMM"', dealer_gd)
         self.assertIn("randf_range(1.65, 1.95)", dialogue_gd)
@@ -701,6 +710,7 @@ class BlackoutRouletteTests(unittest.TestCase):
 
         self.assertNotIn("BLACKOUT_RESULT_FILE", captured["env_no_res"])
         self.assertEqual(captured["env_no_res"]["BLACKOUT_FAM_WHITE_GLOVES"], "1")
+        self.assertEqual(captured["env_no_res"]["BLACKOUT_FAM_ATMOSPHERE"], "1")
         self.assertEqual(captured["env_no_res"]["BLACKOUT_SINGLE_ROUND"], "0")
         self.assertFalse(cfg["games"]["buckshot_roulette"]["single_round_roulette"])
         self.assertTrue(callable(launcher._auto_continue_game1_worker))
@@ -1142,6 +1152,313 @@ class BlackoutRouletteTests(unittest.TestCase):
 
         self.assertIsNone(res)
         self.assertEqual(attached_pids, [100, 200])
+
+
+    def test_launch_args_from_config_are_respected(self) -> None:
+        cfg = json.loads((ROOT_DIR / "config.example.json").read_text(encoding="utf-8"))
+        cfg["games"]["buckshot_roulette"]["exe_path"] = "Buckshot Roulette.exe"
+        cfg["games"]["buckshot_roulette"]["launch_args"] = ["--windowed", "--main-pack", "old.pck"]
+        cfg["games"]["buckshot_roulette"]["fam_brightness"] = 1.15
+        cfg["games"]["buckshot_roulette"]["fam_saturation"] = 1.75
+        with (
+            mock.patch.object(launcher, "IS_LINUX", False),
+            mock.patch.object(launcher, "IS_WINDOWS", True),
+            mock.patch.object(launcher.subprocess, "Popen") as popen_mock,
+        ):
+            popen_mock.return_value = mock.Mock(pid=999)
+            pck = ROOT_DIR / "mods" / "buckshot_blackout.pck"
+            launcher.launch_buckshot_process(cfg, pck, result_file=None)
+            cmd = popen_mock.call_args.args[0]
+            env = popen_mock.call_args.kwargs["env"]
+        self.assertIn("--windowed", cmd)
+        self.assertNotIn("--fullscreen", cmd)
+        self.assertIn(str(pck), cmd)
+        self.assertIn("--blackout-crossover", cmd)
+        self.assertEqual(env["BLACKOUT_FAM_BRIGHTNESS"], "1.15")
+        self.assertEqual(env["BLACKOUT_FAM_SATURATION"], "1.75")
+
+    def test_save_manager_preserves_destination_on_copy_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "backup_local"
+            dst = root / "live_local"
+            src.mkdir()
+            dst.mkdir()
+            (src / "Slot1.sav").write_bytes(b"NEW")
+            (dst / "Slot1.sav").write_bytes(b"ORIGINAL")
+
+            with mock.patch.object(sm.shutil, "copy2", side_effect=PermissionError("locked")):
+                with self.assertRaises(PermissionError):
+                    sm._sync_tree(src, dst)
+            # Original saves must remain intact after failed copy
+            self.assertEqual((dst / "Slot1.sav").read_bytes(), b"ORIGINAL")
+
+    def test_patch_rules_wav_bitdepth_and_single_round_guard(self) -> None:
+        from buckshot_patch.patch_rules import DEALER_FAM_BLOCK, ROUND_SINGLE_WIN_BLOCK
+
+        self.assertIn("bits_per_sample != 8 and bits_per_sample != 16", DEALER_FAM_BLOCK)
+        self.assertIn('OS.get_environment("BLACKOUT_SINGLE_ROUND") == "1"', ROUND_SINGLE_WIN_BLOCK)
+
+    def test_overlay_controller_creates_per_screen_fullscreen_windows(self) -> None:
+        from PyQt6.QtCore import QRect
+        import overlay as ov
+
+        class _FakeSignal:
+            def __init__(self) -> None:
+                self.slots: list = []
+
+            def connect(self, fn) -> None:
+                self.slots.append(fn)
+
+            def disconnect(self, fn) -> None:
+                if fn in self.slots:
+                    self.slots.remove(fn)
+
+        class _FakeScreen:
+            def __init__(self, rect: QRect, dpr: float = 1.0) -> None:
+                self._rect = rect
+                self._dpr = dpr
+                self.geometryChanged = _FakeSignal()
+                self.physicalDotsPerInchChanged = _FakeSignal()
+
+            def geometry(self) -> QRect:
+                return self._rect
+
+            def devicePixelRatio(self) -> float:
+                return self._dpr
+
+        class _FakeApp:
+            def __init__(self) -> None:
+                self.screenAdded = _FakeSignal()
+                self.screenRemoved = _FakeSignal()
+
+        created: list = []
+
+        class _FakeOverlayWin:
+            def __init__(self, bg_hex: str = "#000000", screen=None) -> None:
+                self.bg_hex = bg_hex
+                self.target_screen = screen
+                self.bound_geometry = QRect(screen.geometry()) if screen is not None else QRect()
+                self.opacity = 0.0
+                self.fullscreen_calls = 0
+                self.raise_calls = 0
+                self.closed = False
+                created.append(self)
+
+            def bind_to_screen(self, screen=None) -> None:
+                self.target_screen = screen
+                if screen is not None:
+                    self.bound_geometry = QRect(screen.geometry())
+
+            def setWindowOpacity(self, val: float) -> None:
+                self.opacity = val
+
+            def show_fullscreen_topmost(self) -> None:
+                self.fullscreen_calls += 1
+
+            def raise_topmost(self) -> None:
+                self.raise_calls += 1
+
+            def hide(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+            def deleteLater(self) -> None:
+                pass
+
+        scr0 = _FakeScreen(QRect(0, 0, 1707, 1067), dpr=1.5)
+        scr1 = _FakeScreen(QRect(294, 1600, 1920, 1080), dpr=1.0)
+        app = _FakeApp()
+        screens_box = [[scr0, scr1]]
+
+        with (
+            mock.patch.object(ov, "BlackoutOverlayWindow", _FakeOverlayWin),
+            mock.patch.object(ov.QGuiApplication, "screens", side_effect=lambda: screens_box[0]),
+            mock.patch.object(ov.QGuiApplication, "primaryScreen", return_value=scr0),
+        ):
+            # Default / single-game monitor leaves secondary monitor untouched
+            single = ov._BlackoutOverlayController(app=app, bg_hex="#000000", target_screens=[scr0])
+            single.show_all()
+            self.assertEqual(len(single.windows), 1)
+            self.assertIs(single.windows[0].target_screen, scr0)
+            single.close_all()
+
+            created.clear()
+            # Both monitors targeted (e.g. Game 1 on scr1 and Buckshot on scr0)
+            ctrl = ov._BlackoutOverlayController(app=app, bg_hex="#000000", target_screens=[scr0, scr1])
+            ctrl.show_all()
+            self.assertEqual(len(ctrl.windows), 2)
+            self.assertEqual([w.bound_geometry for w in ctrl.windows], [QRect(0, 0, 1707, 1067), QRect(294, 1600, 1920, 1080)])
+            self.assertTrue(all(w.fullscreen_calls == 1 for w in ctrl.windows))
+
+            ctrl.set_opacity(0.75)
+            self.assertEqual([w.opacity for w in ctrl.windows], [0.75, 0.75])
+
+            # Resolution change on primary screen triggers re-bind and fullscreen update
+            scr0._rect = QRect(0, 0, 2560, 1600)
+            ctrl.sync_screens(force_show=False)
+            self.assertEqual(ctrl.windows[0].bound_geometry, QRect(0, 0, 2560, 1600))
+            self.assertEqual(ctrl.windows[0].fullscreen_calls, 2)
+            self.assertEqual(ctrl.windows[1].fullscreen_calls, 1)
+
+            # Monitor unplug closes stale window cleanly
+            screens_box[0] = [scr0]
+            ctrl.sync_screens(force_show=False)
+            self.assertEqual(len(ctrl.windows), 1)
+            self.assertTrue(created[1].closed)
+            ctrl.close_all()
+
+            # Mixed-DPI target screen resolution tests
+            screens_box[0] = [_FakeScreen(QRect(0, 0, 1707, 1067), dpr=1.5), scr1]
+            scr_a = screens_box[0][0]
+            with mock.patch.object(ov.QGuiApplication, "primaryScreen", return_value=scr_a):
+                resolved_primary = ov.resolve_target_screens(
+                    target_monitor_rects=[(0, 0, 2560, 1600)],
+                    include_primary_screen=True,
+                )
+                self.assertEqual(resolved_primary, [scr_a])
+
+                resolved_secondary = ov.resolve_target_screens(
+                    target_monitor_rects=[(294, 1600, 2214, 2680)],
+                    target_screen_indices=[1],
+                    include_primary_screen=False,
+                )
+                self.assertEqual(resolved_secondary, [scr1])
+
+                resolved_split = ov.resolve_target_screens(
+                    target_monitor_rects=[(294, 1600, 2214, 2680)],
+                    include_primary_screen=True,
+                )
+                self.assertEqual(resolved_split, [scr1, scr_a])
+
+        self.assertEqual(launcher._extract_godot_screen_index(["--fullscreen", "--screen", "1"]), 1)
+        self.assertEqual(launcher._extract_godot_screen_index(["--screen=2"]), 2)
+        self.assertIsNone(launcher._extract_godot_screen_index(["--fullscreen"]))
+
+    def test_platform_compat_raise_topmost_fullscreen_snaps_mismatched_rect(self) -> None:
+        import platform_compat as pc
+
+        if not pc.IS_WINDOWS or pc.wt is None or pc._MONITORINFO is None:
+            self.skipTest("Windows-specific HWND monitor clamping")
+
+        swp_calls: list[tuple] = []
+
+        class _FakeUser32:
+            def MonitorFromWindow(self, hwnd, flags):
+                return 0x1001
+
+            def GetMonitorInfoW(self, hmon, mi_ptr):
+                mi = mi_ptr._obj
+                mi.rcMonitor = pc.wt.RECT(0, 0, 2560, 1600)
+                return 1
+
+            def GetWindowRect(self, hwnd, rect_ptr):
+                r = rect_ptr._obj
+                r.left, r.top, r.right, r.bottom = rect_box[0]
+                return 1
+
+            def SetWindowPos(self, hwnd, after, x, y, cx, cy, flags):
+                swp_calls.append((hwnd, x, y, cx, cy, flags))
+                return 1
+
+        rect_box = [(0, 0, 2214, 2680)]
+        with mock.patch.object(pc, "user32", _FakeUser32()):
+            pc.raise_topmost_fullscreen_window(12345)
+            self.assertEqual(swp_calls[-1], (12345, 0, 0, 2560, 1600, pc._SWP_NOACTIVATE))
+
+            rect_box[0] = (0, 0, 2560, 1600)
+            pc.raise_topmost_fullscreen_window(12345)
+            self.assertEqual(
+                swp_calls[-1],
+                (12345, 0, 0, 0, 0, pc._SWP_NOMOVE | pc._SWP_NOSIZE | pc._SWP_NOACTIVATE),
+            )
+
+    def test_post_bust_state_reset_proceeds_instead_of_cancelling(self) -> None:
+        # Player busts while screen stays bright (> luma threshold), then after min_post_bust_delay_s
+        # Game 1 resets AlcoholCurrent/bBusted for the next scene; must proceed immediately instead of cancelling.
+        frames = [((0, 10, 0.0, False), (0, 15, 0.0, False), (90.0, 200.0))] * 2
+        frames += [((10, 10, 1.0, True), (4, 15, 0.27, False), (80.0, 180.0))] * 7
+        frames += [((0, 10, 0.0, False), (0, 15, 0.0, False), (90.0, 200.0))] * 6
+        res, logs = self._run_listener_scenario(frames)
+        self.assertIsNotNone(res)
+        self.assertTrue(any("post-bust state reset" in line for line in logs))
+        self.assertFalse(any("Transition cancelled" in line for line in logs))
+
+    def test_preexisting_defeated_bartender_does_not_block_next_fight(self) -> None:
+        # An old defeated bartender (15/15 busted=True) lingering in UE5 memory before the player arms
+        # must be treated as stale and NOT block the player's next solo bust as a draw.
+        frames = [((0, 10, 0.0, False), (15, 15, 1.0, True), (90.0, 200.0))] * 3
+        frames += [((10, 10, 1.0, True), (15, 15, 1.0, True), (6.0, 12.0))] * 12
+        res, logs = self._run_listener_scenario(frames)
+        self.assertIsNotNone(res)
+        self.assertFalse(any("Draw detected" in line for line in logs))
+
+    def test_probe_center_screen_luma_uses_window_region(self) -> None:
+        if sw.IS_LINUX or sw.user32 is None or sw.gdi32 is None:
+            self.skipTest("Windows GDI StretchBlt region check")
+
+        stretch_args: list[tuple[int, int, int, int]] = []
+
+        class _FakeUser32:
+            def GetSystemMetrics(self, idx):
+                return 2560 if idx == sw.SM_CXSCREEN else 1600
+
+            def GetDC(self, _hwnd):
+                return 100
+
+            def ReleaseDC(self, _hwnd, _dc):
+                return 1
+
+        class _FakeGdi32:
+            def CreateCompatibleDC(self, _dc):
+                return 200
+
+            def CreateCompatibleBitmap(self, _dc, _w, _h):
+                return 300
+
+            def SelectObject(self, _dc, _obj):
+                return 400
+
+            def SetStretchBltMode(self, _dc, _mode):
+                return 1
+
+            def SetBrushOrgEx(self, _dc, _x, _y, _pt):
+                return 1
+
+            def StretchBlt(self, _hdc_d, _dx, _dy, _dw, _dh, _hdc_s, sx, sy, sw_arg, sh_arg, _rop):
+                stretch_args.append((sx, sy, sw_arg, sh_arg))
+                return 1
+
+            def GetDIBits(self, _dc, _bmp, _start, lines, _buf, _bmi, _usage):
+                return lines
+
+            def DeleteObject(self, _obj):
+                return 1
+
+            def DeleteDC(self, _dc):
+                return 1
+
+        with (
+            mock.patch.object(sw, "_DPI_AWARE_DONE", True),
+            mock.patch.object(sw, "user32", _FakeUser32()),
+            mock.patch.object(sw, "gdi32", _FakeGdi32()),
+        ):
+            res = sw.probe_center_screen_luma(region=(294, 1600, 2214, 2680))
+        self.assertIsNotNone(res)
+        # Central 80% of 1920x1080 starting at (294, 1600)
+        self.assertEqual(stretch_args[-1], (294 + 192, 1600 + 108, 1536, 864))
+
+    def test_missing_probe_proceeds_promptly_on_windows_and_linux(self) -> None:
+        # When screen capture fails/returns None (e.g. exclusive fullscreen / Wayland / desktop lock),
+        # wait_for_player_blackout must proceed cleanly after min_post_bust_delay_s + 0.2s instead of 4.5s stall.
+        frames = [((0, 10, 0.0, False), (0, 15, 0.0, False), None)] * 2
+        frames += [((10, 10, 1.0, True), (4, 15, 0.27, False), None)] * 12
+        res, logs = self._run_listener_scenario(frames)
+        self.assertIsNotNone(res)
+        self.assertTrue(any("Screen capture is unavailable" in line for line in logs))
+        self.assertFalse(any("timed out" in line for line in logs))
 
 
 if __name__ == "__main__":

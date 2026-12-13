@@ -1,6 +1,6 @@
 {
   "project": "BlackoutRoulette",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "language": "",
   "games": {
     "drunken_goddess_reflux": {
@@ -35,11 +35,12 @@
       "steam_appid": 2835570,
       "user_data_dir": "auto",
       "patched_pck_path": "mods/buckshot_blackout.pck",
-      "player_name": "NICKNAME",
+      "player_name": "PLAYER",
       "start_batch": 0,
       "single_round_roulette": false,
       "fam_white_gloves": true,
       "fam_lines": true,
+      "fam_atmosphere": true,
       "fam_voice_dir": "assets/fam_voice",
       "result_file": "mods/blackout_result.txt",
       "launch_args": [

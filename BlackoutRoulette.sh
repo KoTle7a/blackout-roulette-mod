@@ -14,14 +14,18 @@ find_python() {
     return 1
 }
 
-PY="$(find_python)" || {
-    echo "[Blackout Roulette] Python 3.10+ not found. Install it with your package manager." >&2
-    exit 1
-}
-
 deps_ok() {
     "$1" -c 'import PyQt6, PIL, imageio_ffmpeg' >/dev/null 2>&1
 }
+
+if [ -x "$PWD/.venv/bin/python" ] && deps_ok "$PWD/.venv/bin/python"; then
+    PY="$PWD/.venv/bin/python"
+else
+    PY="$(find_python)" || {
+        echo "[Blackout Roulette] Python 3.10+ not found. Install it with your package manager." >&2
+        exit 1
+    }
+fi
 
 if ! deps_ok "$PY"; then
     echo "[Blackout Roulette] Installing required Python packages..."

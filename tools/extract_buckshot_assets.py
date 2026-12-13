@@ -1,7 +1,6 @@
 """Extract plain-text GDScripts, asset inventory, and Ogg/WAV audio from Buckshot Roulette's embedded PCK."""
 
 import argparse
-import os
 import struct
 import subprocess
 from pathlib import Path

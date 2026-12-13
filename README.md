@@ -1,6 +1,6 @@
 # Blackout Roulette
 
-![Version](https://img.shields.io/badge/version-0.0.3-crimson)
+![Version](https://img.shields.io/badge/version-0.0.4-crimson)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20(Proton)-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)
 ![License](https://img.shields.io/badge/license-MIT-green)
@@ -16,9 +16,10 @@ Pass out from drinking in *Drunken Goddess Reflux* → wake up at the table in *
 - **User-friendly GUI Launcher:** double-click `BlackoutRoulette.bat` on Windows or run `./BlackoutRoulette.sh` on Linux to auto-detect both games, customize your table name and match mode, and start playing.
 - **Cross-platform orchestration:** Windows runs both games natively; Linux runs *Drunken Goddess Reflux* through **Proton** and uses the **native Linux build** of *Buckshot Roulette* when available.
 - **Non-invasive UE5 memory listener:** detects player blackout (`bBusted` / alcohol overflow) without modifying *Drunken Goddess Reflux* binaries, suppresses draws/false triggers, and waits for the natural black-screen fade.
-- **Zero-flicker crossover & return:** freezes *Drunken Goddess Reflux* (`NtSuspendProcess` on Windows, `SIGSTOP` on Linux), covers the screen with a DPI-aware fullscreen black overlay + defibrillator audio, and returns seamlessly without flashing the desktop.
+- **Zero-flicker crossover & return:** freezes *Drunken Goddess Reflux* (`NtSuspendProcess` on Windows, `SIGSTOP` on Linux), covers the active game display(s) with a DPI-aware fullscreen black overlay + defibrillator audio without blacking out unrelated monitors, and returns seamlessly without flashing the desktop.
 - **Famm (Femme Soule) replaces the Dealer:**
   - 9 reactive animated states (`idle`, `greet`, `aim`, `drink`, `smug`, `hurt`, `nervous`, `cuffed`, `defeat`).
+  - Atmospheric Godot 4.1.1 shader & dynamic table lighting (`fam_atmosphere`) preserving her warm rose-pink bar palette, grounding shadows, and fading smoothly into a dim silhouette when knocked back into the dark.
   - White gloves on 3D hands (items and shells keep original textures).
   - Replaces `DEALER` with `FAMM` (`ФАММ` in Russian) on the health monitor and target selector.
   - Non-repeating shuffle-bag dialogue lines across all **17 languages** supported by *Buckshot Roulette*, with a higher-pitched feminine dialogue voice.
@@ -92,6 +93,7 @@ py src\launcher.py --attach            :: Attach to an already-running Drunken G
 py src\launcher.py --monitor-only      :: Print live alcohol values without triggering transition
 py src\launcher.py --rebuild-pck       :: Force rebuild mods/buckshot_blackout.pck
 py src\launcher.py --rebuild-sprites   :: Force re-extract assets/fam_dealer spritesheets
+py src\launcher.py --rebuild-only      :: Rebuild PCK/sprites/audio and exit
 py src\launcher.py --no-loop           :: Exit after one Buckshot Roulette match
 py tools\env_check.py                  :: Diagnose detected paths and installed packages
 ```

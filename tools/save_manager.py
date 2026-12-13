@@ -30,24 +30,54 @@ BACKUP_TARGETS: tuple[tuple[str, Path], ...] = (
 
 
 def _sync_tree(src: Path, dst: Path) -> int:
-    """Replace dst cleanly with a copy of src when src exists, returning copied file count."""
-    if dst.exists():
-        shutil.rmtree(dst)
+    """Replace dst cleanly with a staged copy of src when src exists, returning copied file count."""
     if not src.exists():
+        if dst.exists():
+            shutil.rmtree(dst)
         return 0
+
     dst.parent.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    tmp_dst = dst.parent / f".{dst.name}.tmp_{pid}"
+    old_dst = dst.parent / f".{dst.name}.old_{pid}"
+    if tmp_dst.exists():
+        shutil.rmtree(tmp_dst)
+    if old_dst.exists():
+        shutil.rmtree(old_dst)
+
     count = 0
-    for item in src.rglob("*"):
-        rel = item.relative_to(src)
-        target = dst / rel
-        if item.is_dir():
-            target.mkdir(parents=True, exist_ok=True)
-        elif item.is_file():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, target)
-            count += 1
-    if not dst.exists():
-        dst.mkdir(parents=True, exist_ok=True)
+    try:
+        tmp_dst.mkdir(parents=True, exist_ok=True)
+        for item in src.rglob("*"):
+            rel = item.relative_to(src)
+            target = tmp_dst / rel
+            if item.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif item.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, target)
+                count += 1
+    except BaseException:
+        shutil.rmtree(tmp_dst, ignore_errors=True)
+        raise
+
+    had_old = False
+    try:
+        if dst.exists():
+            dst.rename(old_dst)
+            had_old = True
+        tmp_dst.rename(dst)
+    except BaseException:
+        if had_old and old_dst.exists() and not dst.exists():
+            try:
+                old_dst.rename(dst)
+            except OSError:
+                pass
+        shutil.rmtree(tmp_dst, ignore_errors=True)
+        raise
+
+    if had_old and old_dst.exists():
+        shutil.rmtree(old_dst, ignore_errors=True)
     return count
 
 

@@ -1,4 +1,4 @@
-"""Blackout Roulette v0.0.3 — Atmospheric PyQt6 Mod Launcher (RU / EN)."""
+"""Blackout Roulette v0.0.4 — Atmospheric PyQt6 Mod Launcher (RU / EN)."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-MOD_VERSION = "0.0.3"
+MOD_VERSION = "0.0.4"
 SRC_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SRC_DIR.parent
 if str(SRC_DIR) not in sys.path:
@@ -511,9 +511,9 @@ class BlackoutLauncherWindow(QMainWindow):
         row_top.setSpacing(10)
         self.lbl_table_name = QLabel("")
         row_top.addWidget(self.lbl_table_name)
-        self.ed_name = QLineEdit("NICKNAME")
+        self.ed_name = QLineEdit("PLAYER")
         self.ed_name.setMaximumWidth(175)
-        self.ed_name.setMaxLength(12)
+        self.ed_name.setMaxLength(6)
         row_top.addWidget(self.ed_name)
 
         row_top.addSpacing(16)
@@ -558,7 +558,7 @@ class BlackoutLauncherWindow(QMainWindow):
         actions.addWidget(self.btn_test, 1)
 
         self.btn_rebuild = QPushButton("")
-        self.btn_rebuild.clicked.connect(lambda: self._run_launcher(["--rebuild-pck", "--rebuild-sprites", "--test-transition"]))
+        self.btn_rebuild.clicked.connect(lambda: self._run_launcher(["--rebuild-pck", "--rebuild-sprites", "--rebuild-only"]))
         actions.addWidget(self.btn_rebuild, 1)
 
         main.addLayout(actions)
@@ -700,7 +700,7 @@ class BlackoutLauncherWindow(QMainWindow):
         g2_path = str(br.get("exe_path", ""))
         self.ed_g1.setText("" if g1_path.lower() == "auto" else g1_path)
         self.ed_g2.setText("" if g2_path.lower() == "auto" else g2_path)
-        self.ed_name.setText(str(br.get("player_name", "NICKNAME")) or "NICKNAME")
+        self.ed_name.setText((str(br.get("player_name", "PLAYER")) or "PLAYER")[:6])
         self.cb_mode.setCurrentIndex(1 if br.get("single_round_roulette", False) else 0)
         self.chk_gloves.setChecked(bool(br.get("fam_white_gloves", True)))
         self.chk_lines.setChecked(bool(br.get("fam_lines", True)))
@@ -726,7 +726,7 @@ class BlackoutLauncherWindow(QMainWindow):
 
         g2_val = self.ed_g2.text().strip()
         br["exe_path"] = g2_val if g2_val else "auto"
-        br["player_name"] = self.ed_name.text().strip() or "NICKNAME"
+        br["player_name"] = (self.ed_name.text().strip() or "PLAYER")[:6]
         br["single_round_roulette"] = self.cb_mode.currentIndex() == 1
         br["fam_white_gloves"] = self.chk_gloves.isChecked()
         br["fam_lines"] = self.chk_lines.isChecked()
@@ -758,7 +758,7 @@ class BlackoutLauncherWindow(QMainWindow):
         self._log(f"Drunken Goddess Reflux (.exe) — {self.t('log_ok') if ok1 else self.t('log_missing')}")
         self._log(f"Buckshot Roulette (.exe) — {self.t('log_ok') if ok2 else self.t('log_missing')}")
         self._log(self.t("log_cfg_ok"))
-        self._log(self.t("log_summary").format(name=self.ed_name.text().strip() or "NICKNAME", mode=self.cb_mode.currentText()))
+        self._log(self.t("log_summary").format(name=self.ed_name.text().strip() or "PLAYER", mode=self.cb_mode.currentText()))
         self._log(self.t("log_ready"))
 
     def _browse_game1(self) -> None:

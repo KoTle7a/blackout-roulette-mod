@@ -5,7 +5,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from screen_watch import probe_center_screen_luma, wait_for_black_screen_guarded
+from platform_compat import find_visible_window_for_pid, get_window_rect
+from screen_watch import probe_center_screen_luma, screen_capture_available, wait_for_black_screen_guarded
 from ue5_memory import (
     DEFAULT_USTRUCT_SUPERSTRUCT_OFFSET,
     IS_LINUX,
@@ -216,9 +217,9 @@ def evaluate_blackout_trigger(
     if snap.busted:
         if tracker.busted_since is None:
             tracker.busted_since = now
-        if tracker.armed and (now - tracker.busted_since) >= min(bust_confirm_s, 0.10):
+        if tracker.armed and (now - tracker.busted_since + 1e-6) >= min(bust_confirm_s, 0.10):
             return f"bBusted=True (alcohol={snap.alcohol_current}/{snap.alcohol_max})"
-        if snap.alcohol_current >= snap.alcohol_max and (now - tracker.busted_since) >= bust_confirm_s:
+        if snap.alcohol_current >= snap.alcohol_max and (now - tracker.busted_since + 1e-6) >= bust_confirm_s:
             return f"bBusted=True & alcohol>={snap.alcohol_max}"
     else:
         tracker.busted_since = None
@@ -230,12 +231,12 @@ def evaluate_blackout_trigger(
         if tracker.overdose_since is None:
             tracker.overdose_since = now
         elapsed = now - tracker.overdose_since
-        if tracker.armed and elapsed >= bust_confirm_s:
+        if tracker.armed and (elapsed + 1e-6) >= bust_confirm_s:
             if is_cur_over:
                 return f"AlcoholCurrent({snap.alcohol_current})>=AlcoholMax({snap.alcohol_max})"
             return f"AlcoholPercent({snap.alcohol_percent * 100:.1f}%)>=100%"
         # Fallback if user attached mid-bust (never observed healthy first)
-        if not tracker.armed and is_cur_over and is_pct_over and elapsed >= max(0.5, bust_confirm_s):
+        if not tracker.armed and is_cur_over and is_pct_over and (elapsed + 1e-6) >= max(0.5, bust_confirm_s):
             return f"mid-bust attach alcohol={snap.alcohol_current}/{snap.alcohol_max} ({snap.alcohol_percent * 100:.1f}%)"
     else:
         tracker.overdose_since = None
@@ -445,10 +446,20 @@ def wait_for_player_blackout(
         tracked_comps: dict[int, tuple[str, int]] = {}  # comp_addr -> (role, outer_addr)
         trackers: dict[int, ComponentTracker] = {}
         remaining_suppressed: set[int] = set(suppressed_comp_addrs or ())
+        stale_busted_bartenders: set[int] = set()
         seen_death_widgets: set[int] = set()
         last_scan_t = -10.0
         attached_at = time.monotonic()
         ever_tracked_components = False
+
+        if sample_luma is probe_center_screen_luma:
+            def _active_luma_probe() -> tuple[float, ...] | None:
+                hwnd = find_visible_window_for_pid(attached_pid, ignore_minimized=True)
+                reg = get_window_rect(hwnd) if hwnd else None
+                return probe_center_screen_luma(region=reg)
+            effective_luma_probe = _active_luma_probe
+        else:
+            effective_luma_probe = sample_luma
 
         while True:
             live_pids = newest_pids_first(find_pids_by_name(process_name))
@@ -480,15 +491,12 @@ def wait_for_player_blackout(
                 subclass_cache.clear()
                 tracked_comps.clear()
                 trackers.clear()
+                stale_busted_bartenders.clear()
                 seen_death_widgets.clear()
                 last_scan_t = -10.0
 
             now = time.monotonic()
-            has_active_player = any(
-                role == "player" and addr in trackers and trackers[addr].armed
-                for addr, (role, _) in tracked_comps.items()
-            )
-            effective_rescan = rescan_interval_s if has_active_player else min(rescan_interval_s, 0.5)
+            effective_rescan = min(rescan_interval_s, 0.5)
 
             if (now - last_scan_t) >= effective_rescan:
                 last_scan_t = now
@@ -511,6 +519,9 @@ def wait_for_player_blackout(
                     for stale in list(trackers.keys()):
                         if stale not in new_map:
                             trackers.pop(stale, None)
+                    for b_stale in list(stale_busted_bartenders):
+                        if b_stale not in new_map:
+                            stale_busted_bartenders.discard(b_stale)
                     tracked_comps = new_map
                     if new_map:
                         ever_tracked_components = True
@@ -532,7 +543,7 @@ def wait_for_player_blackout(
                     pass
 
             player_snaps: list[tuple[int, int, DrinkerStatusSnapshot]] = []
-            bartender_snaps: list[tuple[int, DrinkerStatusSnapshot]] = []
+            bartender_snaps: list[tuple[int, int, DrinkerStatusSnapshot]] = []
             for comp_addr, (role, outer_addr) in list(tracked_comps.items()):
                 try:
                     comp_flags = reader.read_u32(comp_addr + 0x08)
@@ -540,22 +551,30 @@ def wait_for_player_blackout(
                     if (comp_flags & NON_INSTANCE_FLAGS) or not is_subclass_of(reader, comp_cls, sc_status, subclass_cache):
                         tracked_comps.pop(comp_addr, None)
                         trackers.pop(comp_addr, None)
+                        stale_busted_bartenders.discard(comp_addr)
                         continue
                     snap = reader.read_drinker_status(comp_addr, outer_addr)
                 except OSError:
                     tracked_comps.pop(comp_addr, None)
                     trackers.pop(comp_addr, None)
+                    stale_busted_bartenders.discard(comp_addr)
                     continue
 
                 if role == "player":
                     player_snaps.append((comp_addr, outer_addr, snap))
                 else:
-                    bartender_snaps.append((comp_addr, snap))
+                    bartender_snaps.append((comp_addr, outer_addr, snap))
+                    if 0 < snap.alcohol_max <= MAX_VALID_ALCOHOL and not is_drinker_busted(snap):
+                        stale_busted_bartenders.discard(comp_addr)
 
-            any_bartender_busted = any(is_drinker_busted(b_snap) for _, b_snap in bartender_snaps)
+            any_bartender_busted = any(
+                is_drinker_busted(b_snap)
+                for b_addr, _, b_snap in bartender_snaps
+                if b_addr not in stale_busted_bartenders
+            )
 
             if monitor_only:
-                for comp_addr, b_snap in bartender_snaps:
+                for comp_addr, _, b_snap in bartender_snaps:
                     b_tracker = trackers.setdefault(comp_addr, ComponentTracker())
                     pct_tenths = int(round(b_snap.alcohol_percent * 1000)) if math.isfinite(b_snap.alcohol_percent) else -1
                     b_key = (b_snap.alcohol_current, b_snap.alcohol_max, b_snap.busted, pct_tenths)
@@ -579,8 +598,18 @@ def wait_for_player_blackout(
 
                 prev_armed = tracker.armed
                 reason = evaluate_blackout_trigger(snap, tracker, now, bust_confirm_s=bust_confirm_s)
-                if not prev_armed and tracker.armed and not monitor_only and on_armed is not None:
-                    on_armed()
+                if not prev_armed and tracker.armed:
+                    # Any bartender already busted before this player fight became healthy is a prior defeated NPC, not a draw
+                    for b_addr, _, b_snap in bartender_snaps:
+                        if is_drinker_busted(b_snap):
+                            stale_busted_bartenders.add(b_addr)
+                    any_bartender_busted = any(
+                        is_drinker_busted(b_snap)
+                        for b_addr, _, b_snap in bartender_snaps
+                        if b_addr not in stale_busted_bartenders
+                    )
+                    if not monitor_only and on_armed is not None:
+                        on_armed()
                 draw_blocked = bool(reason and any_bartender_busted)
                 if draw_blocked:
                     tracker.draw_suppressed = True
@@ -614,22 +643,24 @@ def wait_for_player_blackout(
                         return snap
 
                     log(f"[UE5] BLACKOUT TRIGGERED! reason={reason}; waiting for stable black screen...")
+                    wait_start = time.monotonic()
 
                     def _should_cancel() -> str | None:
                         if not find_pids_by_name(process_name):
                             return "game process exited"
-                        try:
-                            cur_player = reader.read_drinker_status(comp_addr, outer_addr)
-                            if (
-                                not is_drinker_busted(cur_player)
-                                and 0 < cur_player.alcohol_max <= MAX_VALID_ALCOHOL
-                            ):
-                                return "player recovered (not busted anymore)"
-                        except OSError:
-                            pass
+                        if (time.monotonic() - wait_start) < min_post_bust_delay_s:
+                            try:
+                                cur_player = reader.read_drinker_status(comp_addr, outer_addr)
+                                if (
+                                    not is_drinker_busted(cur_player)
+                                    and 0 < cur_player.alcohol_max <= MAX_VALID_ALCOHOL
+                                ):
+                                    return "player recovered before blackout"
+                            except OSError:
+                                pass
 
                         for b_addr, (b_role, b_outer) in list(tracked_comps.items()):
-                            if b_role != "bartender":
+                            if b_role != "bartender" or b_addr in stale_busted_bartenders:
                                 continue
                             try:
                                 b_flags = reader.read_u32(b_addr + 0x08)
@@ -647,12 +678,18 @@ def wait_for_player_blackout(
                             p_flags = reader.read_u32(comp_addr + 0x08)
                             if p_flags & NON_INSTANCE_FLAGS:
                                 return "battle component torn down"
+                            cur_player = reader.read_drinker_status(comp_addr, outer_addr)
+                            if (
+                                not is_drinker_busted(cur_player)
+                                and 0 < cur_player.alcohol_max <= MAX_VALID_ALCOHOL
+                            ):
+                                return "post-bust state reset"
                         except OSError:
                             return "battle component unreadable"
                         return None
 
                     proceed = wait_for_black_screen_guarded(
-                        sample_luma=sample_luma,
+                        sample_luma=effective_luma_probe,
                         should_cancel=_should_cancel,
                         should_proceed_early=_should_proceed_early,
                         min_delay_s=min_post_bust_delay_s,
@@ -664,6 +701,7 @@ def wait_for_player_blackout(
                         clock_fn=time.monotonic,
                         sleep_fn=time.sleep,
                         log=log,
+                        proceed_when_probe_missing=True,
                     )
                     if not proceed:
                         # Suppress repeated triggers if player remains busted during a draw animation

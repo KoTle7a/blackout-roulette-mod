@@ -11,7 +11,7 @@ A clear description of what happened.
 ## Game Versions
 - **Drunken Goddess Reflux (Steam build / date):**
 - **Buckshot Roulette version:** (e.g. v2.2.0 hotfix 6)
-- **Windows version:** (e.g. Windows 11 24H2)
+- **OS version:** (e.g. Windows 11 24H2, or Linux distro + Proton version)
 - **Python version:** (e.g. 3.11.9)
 
 ## Steps to Reproduce

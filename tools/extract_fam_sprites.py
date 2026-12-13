@@ -409,7 +409,10 @@ def main() -> None:
         parser.add_argument(f"--{state}", default="", help=f"Override MP4 filename for '{state}' state")
     args = parser.parse_args()
 
-    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    cfg_path = Path(args.config)
+    if not cfg_path.is_file() and cfg_path == ROOT_DIR / "config.json":
+        cfg_path = ROOT_DIR / "config.example.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     if args.list_clips:
         pak_path, _ = _resolve_pak_and_ffmpeg(cfg)
         entries = _parse_pak_v12_entries(pak_path)

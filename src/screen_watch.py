@@ -122,8 +122,12 @@ def _ensure_dpi_aware() -> None:
         pass
 
 
-def _probe_linux_screen_luma(grid_w: int = GRID_W, grid_h: int = GRID_H) -> tuple[float, float, float] | None:
-    """Capture the central 80% of the screen with PIL/grim and return (avg, p90, max)."""
+def _probe_linux_screen_luma(
+    grid_w: int = GRID_W,
+    grid_h: int = GRID_H,
+    region: tuple[int, int, int, int] | None = None,
+) -> tuple[float, float, float] | None:
+    """Capture the central 80% of the game window/screen with PIL/grim and return (avg, p90, max)."""
     image = capture_screen_image()
     if image is None:
         return None
@@ -133,11 +137,21 @@ def _probe_linux_screen_luma(grid_w: int = GRID_W, grid_h: int = GRID_H) -> tupl
         width, height = image.size
         if width <= 0 or height <= 0:
             return None
+        left, top, right, bottom = 0, 0, width, height
+        if region is not None:
+            rl, rt, rr, rb = region
+            cl = max(0, min(width, int(rl)))
+            ct = max(0, min(height, int(rt)))
+            cr = max(0, min(width, int(rr)))
+            cb = max(0, min(height, int(rb)))
+            if cr - cl >= 16 and cb - ct >= 16:
+                left, top, right, bottom = cl, ct, cr, cb
+        rw, rh = right - left, bottom - top
         box = (
-            int(width * 0.10),
-            int(height * 0.10),
-            max(int(width * 0.10) + 1, int(width * 0.90)),
-            max(int(height * 0.10) + 1, int(height * 0.90)),
+            left + int(rw * 0.10),
+            top + int(rh * 0.10),
+            max(left + int(rw * 0.10) + 1, left + int(rw * 0.90)),
+            max(top + int(rh * 0.10) + 1, top + int(rh * 0.90)),
         )
         small = image.crop(box).convert("RGB").resize((grid_w, grid_h), Image.Resampling.HAMMING)
         pixels = list(small.getdata())
@@ -151,20 +165,29 @@ def _probe_linux_screen_luma(grid_w: int = GRID_W, grid_h: int = GRID_H) -> tupl
         return None
 
 
-def probe_center_screen_luma(grid_w: int = GRID_W, grid_h: int = GRID_H) -> tuple[float, float, float] | None:
-    """Capture the central 80% of the primary screen into an 8x6 HALFTONE grid and return (avg, p90, max)."""
+def probe_center_screen_luma(
+    grid_w: int = GRID_W,
+    grid_h: int = GRID_H,
+    region: tuple[int, int, int, int] | None = None,
+) -> tuple[float, float, float] | None:
+    """Capture the central 80% of the target window (or primary screen) into an 8x6 HALFTONE grid."""
     if IS_LINUX:
-        return _probe_linux_screen_luma(grid_w, grid_h)
+        return _probe_linux_screen_luma(grid_w, grid_h, region=region)
     if user32 is None or gdi32 is None:
         return None
     _ensure_dpi_aware()
-    sw = user32.GetSystemMetrics(SM_CXSCREEN)
-    sh = user32.GetSystemMetrics(SM_CYSCREEN)
+    if region is not None and (region[2] - region[0]) >= 16 and (region[3] - region[1]) >= 16:
+        base_x, base_y = int(region[0]), int(region[1])
+        sw, sh = int(region[2] - region[0]), int(region[3] - region[1])
+    else:
+        base_x, base_y = 0, 0
+        sw = user32.GetSystemMetrics(SM_CXSCREEN)
+        sh = user32.GetSystemMetrics(SM_CYSCREEN)
     if sw <= 0 or sh <= 0:
         return None
 
-    src_x = int(sw * 0.10)
-    src_y = int(sh * 0.10)
+    src_x = base_x + int(sw * 0.10)
+    src_y = base_y + int(sh * 0.10)
     src_w = max(1, int(sw * 0.80))
     src_h = max(1, int(sh * 0.80))
 
@@ -339,7 +362,7 @@ def wait_for_black_screen(
         clock_fn=clock_fn,
         sleep_fn=sleep_fn,
         log=log,
-        proceed_when_probe_missing=IS_LINUX and not screen_capture_available(),
+        proceed_when_probe_missing=True,
     )
     if not ok:
         return reason_box[0]
