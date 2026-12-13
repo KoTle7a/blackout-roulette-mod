@@ -11,7 +11,7 @@ Pass out from drinking in *Drunken Goddess Reflux* → wake up at the table in *
 
 > **Disclaimer:** Unofficial fan-made mod, not affiliated with the developers or publishers of either game. This repository contains **zero copyrighted game code or assets** — all script patches (`src/buckshot_patch/patch_rules.py`), Famm spritesheets, and transition audio are applied/generated locally on your PC from your own legally installed copies of both games on first launch.
 
-https://github.com/user-attachments/assets/d52cb745-d7b6-4b63-9eb2-847ff264dd7e
+<img width="640" height="360" alt="blackout_crossover_github_under10mb" src="https://github.com/user-attachments/assets/edc8e04b-03ef-4e9a-9319-61702d3acf32" />
 
 ## Features / Возможности
 
