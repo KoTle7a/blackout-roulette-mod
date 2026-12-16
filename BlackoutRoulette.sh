@@ -45,12 +45,28 @@ if ! deps_ok "$PY"; then
     fi
 fi
 
-if [ "$(id -u)" != "0" ] && [ -r /proc/sys/kernel/yama/ptrace_scope ]; then
+if [ "$(id -u)" = "0" ]; then
+    cat >&2 <<'ROOTMSG'
+[Blackout Roulette] Do not run the launcher as root (via sudo) — it cannot work that way.
+  Wine/Proton refuses to use a prefix owned by another user, so Game 1 fails with:
+    wine: '<prefix>' is not owned by you
+  Also every generated file (config.json, mods/*.pck, assets/*) is left owned by root.
+  Start it as your desktop user instead: ./BlackoutRoulette.sh
+  If files were already created as root, fix the owner once:
+    sudo chown -R "$(id -un):$(id -gn)" <mod folder>
+ROOTMSG
+    exit 1
+fi
+
+if [ -r /proc/sys/kernel/yama/ptrace_scope ]; then
     scope="$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 0)"
     if [ "$scope" != "0" ]; then
-        echo "[Blackout Roulette] NOTE: kernel.yama.ptrace_scope=$scope blocks reading the Proton game's memory."
-        echo "  Run once per session: sudo sysctl kernel.yama.ptrace_scope=0"
-        echo "  Or start this launcher with sudo -E (same idea as 'Run as Administrator' on Windows)."
+        echo "[Blackout Roulette] NOTE: kernel.yama.ptrace_scope=$scope."
+        echo "  The launcher registers itself as a child subreaper, so the game it starts stays in"
+        echo "  its process tree and memory reading works without root. Loosening the policy is only"
+        echo "  needed for --attach to a game launched by Steam:"
+        echo "    sudo sysctl kernel.yama.ptrace_scope=0   # until reboot"
+        echo "  Do not start this launcher with sudo -E: Wine/Proton cannot use your prefix as root."
         echo
     fi
 fi

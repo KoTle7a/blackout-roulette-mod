@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -54,9 +55,15 @@ def main() -> None:
         print(f"  proton: {'OK' if proton else 'MISSING'} -> {proton or 'install Proton in Steam'}")
         try:
             scope = Path("/proc/sys/kernel/yama/ptrace_scope").read_text().strip()
-            print(f"  ptrace_scope: {scope} {'(OK)' if scope == '0' else '(needs sudo sysctl kernel.yama.ptrace_scope=0)'}")
+            if scope == "0":
+                note = "(OK)"
+            else:
+                note = "(OK for games the launcher spawns; needed only for --attach)"
+            print(f"  ptrace_scope: {scope} {note}")
         except OSError:
             print("  ptrace_scope: not exposed by this kernel")
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            print("  WARNING: running as root — Proton cannot use a prefix owned by another user, use your desktop user")
         for tool in ("xdotool", "wmctrl", "grim", "spectacle"):
             print(f"  {tool}: {shutil.which(tool) or 'NOT IN PATH'}")
     for cmd in ("dotnet", "git", "godot", "gdre_tools"):

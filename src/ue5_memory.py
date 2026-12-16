@@ -37,6 +37,8 @@ NON_LIVE_OBJECT_FLAGS = (
 )
 
 DEFAULT_USTRUCT_SUPERSTRUCT_OFFSET = 0x40
+MIN_USER_ADDRESS = 0x10000
+MAX_USER_ADDRESS = 0x7FFFFFFFFFFF
 
 try:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -58,12 +60,13 @@ def linux_ptrace_hint() -> str:
         pass
     scope_line = f"Current kernel.yama.ptrace_scope={scope}. " if scope else ""
     return (
-        f"{scope_line}Linux does not allow reading another user's process memory by default. "
-        "For the current session run: sudo sysctl kernel.yama.ptrace_scope=0. "
-        "To make it permanent add 'kernel.yama.ptrace_scope = 0' to "
-        "/etc/sysctl.d/99-blackout-roulette.conf and run 'sudo sysctl --system'. "
-        "Only do this on a single-user machine you trust. Running the whole launcher as root "
-        "is not recommended."
+        f"{scope_line}The launcher normally registers itself as a child subreaper so the game Proton "
+        "detaches stays in its process tree and memory reading works with the default policy. If you "
+        "see this error anyway (for example with --attach to a game that Steam launched), loosen the "
+        "policy for the current session with: sudo sysctl kernel.yama.ptrace_scope=0 (permanent: "
+        "'kernel.yama.ptrace_scope = 0' in /etc/sysctl.d/99-blackout-roulette.conf, then "
+        "'sudo sysctl --system'). Only do this on a single-user machine you trust. Do not run the "
+        "whole launcher as root: Wine/Proton refuses a prefix owned by another user."
     )
 
 
@@ -763,12 +766,14 @@ class UE5ProcessReader:
             self.handle = None
 
     def read_bytes(self, addr: int, size: int) -> bytes:
+        if size < 0 or addr < 0 or addr < MIN_USER_ADDRESS or addr + size - 1 > MAX_USER_ADDRESS:
+            raise OSError(f"Read address out of range at {addr:#x} size={size}")
         if kernel32 is None:
             if self._linux_fd is None:
                 raise OSError("Process memory handle is closed")
             try:
                 data = os.pread(self._linux_fd, size, addr)
-            except OSError as exc:
+            except (OSError, OverflowError) as exc:
                 raise OSError(f"pread failed at {addr:#x} size={size}: {exc}") from exc
             if len(data) != size:
                 raise OSError(f"pread short read at {addr:#x}: got {len(data)} of {size} bytes")
@@ -856,12 +861,12 @@ class UE5ProcessReader:
             if cur == target_cls:
                 matched = True
                 break
-            if not cur or cur < 0x10000 or cur in visited:
+            if cur < MIN_USER_ADDRESS or cur > MAX_USER_ADDRESS or cur in visited:
                 break
             visited.add(cur)
             try:
                 cur = self.read_u64(cur + self.superstruct_offset)
-            except OSError:
+            except (OSError, OverflowError):
                 break
 
         self._subclass_cache[key] = matched
@@ -1039,7 +1044,7 @@ class UE5ProcessReader:
             raw_chunk = self.read_bytes(cptr, count_in_chunk * item_stride)
             for idx in range(count_in_chunk):
                 obj = struct.unpack_from("<Q", raw_chunk, idx * item_stride + 8)[0]
-                if not obj or obj < 0x10000:
+                if obj < MIN_USER_ADDRESS or obj > MAX_USER_ADDRESS:
                     continue
                 try:
                     hdr = self.read_bytes(obj, 32)
@@ -1148,12 +1153,12 @@ class UE5ProcessReader:
             for idx in range(count_in_chunk):
                 # In UE 5.8, FUObjectItem (24 bytes) stores Flags at +0x00..+0x07 and UObject* at +0x08
                 obj = struct.unpack_from("<Q", raw_chunk, idx * item_stride + 8)[0]
-                if not obj or obj < 0x10000:
+                if obj < MIN_USER_ADDRESS or obj > MAX_USER_ADDRESS:
                     continue
                 # Quick header read: vtable(8) + flags(4) + idx(4) + class(8) + fname(8) + outer(8) = 40 bytes
                 try:
                     hdr = self.read_bytes(obj, 40)
-                except OSError:
+                except (OSError, OverflowError):
                     continue
                 flags, _, cls_ptr, _, outer_ptr = struct.unpack_from("<IiQQQ", hdr, 8)
                 if flags & exclude_flags:

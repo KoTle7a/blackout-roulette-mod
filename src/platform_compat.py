@@ -15,6 +15,48 @@ IS_WINDOWS = sys.platform.startswith("win")
 IS_LINUX = sys.platform.startswith("linux")
 IS_MACOS = sys.platform == "darwin"
 
+
+PR_SET_CHILD_SUBREAPER = 36
+
+
+def enable_child_subreaper() -> bool:
+    """Make orphaned descendants re-parent to this process instead of systemd --user.
+
+    Proton hands the game over to a detached Wine process, so it stops being a descendant
+    of the launcher. With kernel.yama.ptrace_scope=1 restricted ptrace only allows
+    descendants to read /proc/<pid>/mem, which made the mod fail with "Access denied".
+    As a child subreaper we adopt those detached processes, keeping the default policy happy
+    without running anything as root.
+    """
+    if not IS_LINUX:
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl = libc.prctl
+        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        prctl.restype = ctypes.c_int
+        return prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def root_launcher_error() -> str | None:
+    """Explain why the launcher must not be started as root on Linux.
+
+    Wine/Proton refuses a prefix owned by another user, so Game 1 dies with
+    "wine: '<prefix>' is not owned by you" and every generated file ends up root-owned.
+    ptrace access for games this launcher spawns itself works without root, so sudo only breaks things.
+    """
+    if not IS_LINUX or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return None
+    user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "your desktop user"
+    return (
+        "The launcher is running as root (sudo), which cannot work: Wine/Proton refuses a prefix "
+        f"owned by another user, so Game 1 fails with \"wine: '<prefix>' is not owned by you\". "
+        f"Close it and start the launcher as {user} (./BlackoutRoulette.sh). If a sudo run already "
+        f"created root-owned files, fix them once with: sudo chown -R {user}:{user} \"$PWD\""
+    )
+
 try:
     import ctypes.wintypes as wt
 except ImportError:

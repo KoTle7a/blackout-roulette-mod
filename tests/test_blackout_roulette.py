@@ -135,6 +135,33 @@ class BlackoutRouletteTests(unittest.TestCase):
         self.assertTrue(ul.is_subclass_of(mock, bp_bartender, sc_bartender, cache))
         self.assertFalse(ul.is_subclass_of(mock, bp_bartender, sc_player, cache))
 
+    def test_invalid_read_addresses_do_not_overflow(self) -> None:
+        reader = object.__new__(um.UE5ProcessReader)
+        reader._linux_fd = 1
+        with mock.patch.object(os, "pread", side_effect=AssertionError("pread must not be called")):
+            for bad_addr in (-8, 0, um.MIN_USER_ADDRESS - 1, 0x7FFFFFFFFFFFFFF8, 0xFFFFFFFFFFFFFFFF):
+                with self.assertRaises(OSError):
+                    reader.read_bytes(bad_addr, 8)
+
+            # A read crossing the canonical user-space boundary must be rejected as well.
+            with self.assertRaises(OSError):
+                reader.read_bytes(um.MAX_USER_ADDRESS - 3, 8)
+
+        class _GarbageReader:
+            superstruct_offset = 0x40
+            _subclass_cache: dict[tuple[int, int], bool] = {}
+
+            def read_bytes(self, addr: int, size: int) -> bytes:
+                raise OverflowError("Python int too large to convert to C long")
+
+            def read_u64(self, addr: int) -> int:
+                return struct.unpack("<Q", self.read_bytes(addr, 8))[0]
+
+        cache: dict[tuple[int, int], bool] = {}
+        self.assertFalse(ul.is_subclass_of(_GarbageReader(), 0x40000, 0x30000, cache))
+        self.assertFalse(um.UE5ProcessReader.is_subclass_of(_GarbageReader(), 0x40000, 0x30000))
+        self.assertFalse(um.UE5ProcessReader.is_subclass_of(_GarbageReader(), 0x7FFFFFFFFFFFFFFF, 0x30000))
+
     def test_fname_pool_calibration_and_decoding(self) -> None:
         base = 0x140000000
         block0 = 0x700000
