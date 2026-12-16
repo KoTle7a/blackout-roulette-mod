@@ -35,8 +35,10 @@ from path_resolver import (
 from platform_compat import (
     IS_LINUX,
     IS_WINDOWS,
+    enable_child_subreaper,
     game_visible_path,
     get_window_monitor_rect,
+    root_launcher_error,
     send_enter_key,
 )
 from pck_patcher import build_patched_pck
@@ -711,6 +713,12 @@ def _read_and_clear_result(result_file: Path) -> str:
 
 
 def main() -> None:
+    root_error = root_launcher_error()
+    if root_error:
+        print(f"[ERROR] {root_error}", file=sys.stderr)
+        raise SystemExit(1)
+    enable_child_subreaper()
+
     parser = argparse.ArgumentParser(description="Blackout Roulette crossover launcher")
     parser.add_argument("--config", default=str(ROOT_DIR / "config.json"))
     parser.add_argument("--rebuild-pck", action="store_true", help="Force rebuild mods/buckshot_blackout.pck")

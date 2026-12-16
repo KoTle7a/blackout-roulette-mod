@@ -65,16 +65,15 @@ On first run, the launcher will automatically:
 2. Create `config.json` from `config.example.json` and auto-detect both games via Steam libraries / Proton prefixes / common folders (or let you pick them with *Browse...*).
 3. Build `mods/buckshot_blackout.pck`, extract Famm spritesheets into `assets/fam_dealer/`, and mix `assets/transition.wav` locally from your installed games.
 
-### Linux: one-time memory permission
+### Linux: memory access (ptrace)
 
-Reading a Proton game's memory requires `ptrace` access. On most distributions `kernel.yama.ptrace_scope` is `1`, which blocks it. The launcher prints a reminder if this is the case. Pick one option:
+The mod reads Game 1's memory, which needs `ptrace` access. With the default restricted policy (`kernel.yama.ptrace_scope=1`) a process may only read memory of its own descendants. Proton detaches the game process from the launcher (it gets re-parented to `systemd --user`), so the launcher registers itself as a **child subreaper** (`PR_SET_CHILD_SUBREAPER` in `platform_compat.enable_child_subreaper()`): the detached game is adopted by the launcher again and stays readable — no `sudo` and no sysctl changes needed.
+
+You only need to loosen the policy when you attach to a game that **Steam** started (`--attach`), or if you still hit `Access denied ... ptrace`:
 
 ```bash
 # For the current session only (resets on reboot):
 sudo sysctl kernel.yama.ptrace_scope=0
-
-# Or start the launcher with elevated ptrace permission:
-sudo -E ./BlackoutRoulette.sh
 ```
 
 To make it permanent (single-user machine you trust):
@@ -83,6 +82,8 @@ To make it permanent (single-user machine you trust):
 echo 'kernel.yama.ptrace_scope = 0' | sudo tee /etc/sysctl.d/99-blackout-roulette.conf
 sudo sysctl --system
 ```
+
+> **Do not run the launcher itself with `sudo` / `sudo -E`.** Wine and Proton refuse to use a prefix owned by another user, so Game 1 fails with `wine: '.../compatdata/<appid>/pfx' is not owned by you`, and every generated file (`config.json`, `mods/*.pck`, `assets/*`) ends up owned by root. If that already happened, fix it once with `sudo chown -R "$USER:$USER" ~/blackout-roulette-mod` and start the launcher normally.
 
 `--test-transition` does not need memory access and works without this step.
 
@@ -122,7 +123,8 @@ python3 tools/env_check.py
 ## Troubleshooting / Решение проблем
 
 - **Antivirus / Windows Defender warning:** The mod reads *Drunken Goddess Reflux* memory (`ReadProcessMemory`) and suspends/resumes its process (`NtSuspendProcess`). See [`SECURITY.md`](SECURITY.md) for details.
-- **Linux: "Access denied ... ptrace"**: see *Linux: one-time memory permission* above.
+- **Linux: "Access denied ... ptrace"**: only needed for `--attach`; see *Linux: memory access (ptrace)* above.
+- **Linux: `wine: '.../pfx' is not owned by you`**: the launcher was started with `sudo`. Run it as your desktop user (`./BlackoutRoulette.sh`); Proton cannot use a prefix owned by another account.
 - **Linux: `Proton was not found`**: install/update Proton in Steam (`Steam → Settings → Compatibility`), or set `tools.proton_path` to `.../steamapps/common/Proton 11.0/proton`.
 - **Cannot read Game 1 memory on Windows:** If *Drunken Goddess Reflux* is running as Administrator, launch `BlackoutRoulette.bat` as Administrator too.
 - **Buckshot Roulette updated on Steam:** Click **Пересобрать патч** in the launcher (or run `--rebuild-pck`).

@@ -10,6 +10,8 @@ from screen_watch import probe_center_screen_luma, screen_capture_available, wai
 from ue5_memory import (
     DEFAULT_USTRUCT_SUPERSTRUCT_OFFSET,
     IS_LINUX,
+    MAX_USER_ADDRESS,
+    MIN_USER_ADDRESS,
     DrinkerStatusSnapshot,
     NON_LIVE_OBJECT_FLAGS,
     RF_ARCHETYPE_OBJECT,
@@ -52,12 +54,12 @@ def is_subclass_of(
         if cur == target_cls:
             matched = True
             break
-        if not cur or cur < 0x10000 or cur in visited:
+        if cur < MIN_USER_ADDRESS or cur > MAX_USER_ADDRESS or cur in visited:
             break
         visited.add(cur)
         try:
             cur = reader.read_u64(cur + super_off)
-        except OSError:
+        except (OSError, OverflowError):
             break
 
     cache[key] = matched

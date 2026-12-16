@@ -35,7 +35,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from path_resolver import default_steam_common_dir, resolve_runtime_paths
-from platform_compat import IS_LINUX
+from platform_compat import IS_LINUX, enable_child_subreaper, root_launcher_error
 from ue5_memory import find_pids_by_name, resume_pids
 
 if hasattr(ctypes, "WinDLL"):
@@ -875,6 +875,11 @@ class BlackoutLauncherWindow(QMainWindow):
 
 def main() -> None:
     app = QApplication(sys.argv)
+    root_error = root_launcher_error()
+    if root_error:
+        QMessageBox.critical(None, f"Blackout Roulette — Launcher v{MOD_VERSION}", root_error)
+        sys.exit(1)
+    enable_child_subreaper()
     win = BlackoutLauncherWindow()
     win.show()
     sys.exit(app.exec())
