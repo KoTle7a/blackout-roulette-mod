@@ -20,6 +20,7 @@ from ue5_memory import (
     find_pids_by_name,
     get_module_base,
     get_module_base_with_error,
+    is_valid_user_address,
     linux_ptrace_hint,
     newest_pids_first,
 )
@@ -54,7 +55,7 @@ def is_subclass_of(
         if cur == target_cls:
             matched = True
             break
-        if cur < MIN_USER_ADDRESS or cur > MAX_USER_ADDRESS or cur in visited:
+        if not is_valid_user_address(cur) or cur in visited:
             break
         visited.add(cur)
         try:
@@ -105,14 +106,14 @@ def find_all_status_components(
     for obj_addr, flags, _, outer_addr in hits:
         if flags & NON_INSTANCE_FLAGS:
             continue
-        if not outer_addr or outer_addr < 0x10000:
+        if not is_valid_user_address(outer_addr):
             continue
         try:
             outer_flags = reader.read_u32(outer_addr + 0x08)
             if outer_flags & NON_INSTANCE_FLAGS:
                 continue
             outer_cls = reader.read_u64(outer_addr + 0x10)
-        except OSError:
+        except (OSError, OverflowError):
             continue
 
         role = classify_drinker_owner(reader, outer_addr, outer_cls, sc_player, sc_bartender, subclass_cache)

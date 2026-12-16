@@ -3,6 +3,19 @@
 set -u
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
 
+if [ "$(id -u)" = "0" ]; then
+    cat >&2 <<'ROOTMSG'
+[Blackout Roulette] Do not run the launcher as root (via sudo) — it cannot work that way.
+  Wine/Proton refuses to use a prefix owned by another user, so Game 1 fails with:
+    wine: '<prefix>' is not owned by you
+  Also every generated file (.venv, config.json, mods/*.pck, assets/*) is left owned by root.
+  Start it as your desktop user instead: ./BlackoutRoulette.sh
+  If files were already created as root, fix the owner once:
+    sudo chown -R "$(id -un):$(id -gn)" <mod folder>
+ROOTMSG
+    exit 1
+fi
+
 find_python() {
     for candidate in python3 python; do
         command -v "$candidate" >/dev/null 2>&1 || continue
@@ -43,19 +56,6 @@ if ! deps_ok "$PY"; then
             exit 1
         }
     fi
-fi
-
-if [ "$(id -u)" = "0" ]; then
-    cat >&2 <<'ROOTMSG'
-[Blackout Roulette] Do not run the launcher as root (via sudo) — it cannot work that way.
-  Wine/Proton refuses to use a prefix owned by another user, so Game 1 fails with:
-    wine: '<prefix>' is not owned by you
-  Also every generated file (config.json, mods/*.pck, assets/*) is left owned by root.
-  Start it as your desktop user instead: ./BlackoutRoulette.sh
-  If files were already created as root, fix the owner once:
-    sudo chown -R "$(id -un):$(id -gn)" <mod folder>
-ROOTMSG
-    exit 1
 fi
 
 if [ -r /proc/sys/kernel/yama/ptrace_scope ]; then

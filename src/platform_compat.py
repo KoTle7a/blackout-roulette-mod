@@ -49,12 +49,16 @@ def root_launcher_error() -> str | None:
     """
     if not IS_LINUX or not hasattr(os, "geteuid") or os.geteuid() != 0:
         return None
-    user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "your desktop user"
+    sudo_user = os.environ.get("SUDO_USER", "").strip()
+    env_user = os.environ.get("USER", "").strip()
+    user = sudo_user or (env_user if env_user and env_user != "root" else "")
+    user_label = user or "your desktop user"
+    chown_owner = f"{user}:" if user else '"$(id -un):$(id -gn)"'
     return (
         "The launcher is running as root (sudo), which cannot work: Wine/Proton refuses a prefix "
         f"owned by another user, so Game 1 fails with \"wine: '<prefix>' is not owned by you\". "
-        f"Close it and start the launcher as {user} (./BlackoutRoulette.sh). If a sudo run already "
-        f"created root-owned files, fix them once with: sudo chown -R {user}:{user} \"$PWD\""
+        f"Close it and start the launcher as {user_label} (./BlackoutRoulette.sh). If a sudo run already "
+        f"created root-owned files, fix them once with: sudo chown -R {chown_owner} \"$PWD\""
     )
 
 try:

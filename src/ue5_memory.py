@@ -40,6 +40,15 @@ DEFAULT_USTRUCT_SUPERSTRUCT_OFFSET = 0x40
 MIN_USER_ADDRESS = 0x10000
 MAX_USER_ADDRESS = 0x7FFFFFFFFFFF
 
+
+def is_valid_user_address(addr: int, size: int = 1) -> bool:
+    """Return True if [addr, addr + size) lies within canonical 64-bit user space."""
+    if size < 0 or addr < MIN_USER_ADDRESS:
+        return False
+    if size == 0:
+        return addr <= MAX_USER_ADDRESS
+    return addr + size - 1 <= MAX_USER_ADDRESS
+
 try:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 except Exception:
@@ -526,11 +535,21 @@ def terminate_pids(pids: list[int]) -> None:
 def _linux_pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        pass
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = stat.rfind(")")
+        if rparen >= 0:
+            fields = stat[rparen + 2 :].split()
+            # Adopted subreaper children stay zombies ('Z') until reaped; treat them as dead.
+            if fields and fields[0] in ("Z", "X", "x"):
+                return False
+    except OSError:
+        pass
+    return True
 
 
 def linux_pid_start_time(pid: int) -> int:
@@ -701,10 +720,10 @@ class UE5ProcessReader:
         try:
             objects_ptr = self.read_u64(self.base + rva)
             num_elements = self.read_i32(self.base + rva + 0x08)
-            if not (0x10000 <= objects_ptr < 0x7FFFFFFFFFFF and 5000 <= num_elements <= 2_000_000):
+            if not (is_valid_user_address(objects_ptr, 8) and 5000 <= num_elements <= 2_000_000):
                 return False
             chunk0 = self.read_u64(objects_ptr)
-            return 0x10000 <= chunk0 < 0x7FFFFFFFFFFF
+            return is_valid_user_address(chunk0, 8)
         except OSError:
             return False
 
@@ -766,7 +785,7 @@ class UE5ProcessReader:
             self.handle = None
 
     def read_bytes(self, addr: int, size: int) -> bytes:
-        if size < 0 or addr < 0 or addr < MIN_USER_ADDRESS or addr + size - 1 > MAX_USER_ADDRESS:
+        if not is_valid_user_address(addr, size):
             raise OSError(f"Read address out of range at {addr:#x} size={size}")
         if kernel32 is None:
             if self._linux_fd is None:
@@ -861,7 +880,7 @@ class UE5ProcessReader:
             if cur == target_cls:
                 matched = True
                 break
-            if cur < MIN_USER_ADDRESS or cur > MAX_USER_ADDRESS or cur in visited:
+            if not is_valid_user_address(cur) or cur in visited:
                 break
             visited.add(cur)
             try:
@@ -884,7 +903,7 @@ class UE5ProcessReader:
             return None
         pool_rva = fname_rva if fname_rva is not None else getattr(self, "rva_fname_pool", RVA_FNAMEPOOL)
         block_ptr = self.read_u64(self.base + pool_rva + blocks_offset + block_idx * 8)
-        if not block_ptr or block_ptr < 0x10000:
+        if not is_valid_user_address(block_ptr):
             return None
         entry_addr = block_ptr + entry_offset
         header = self.read_u16(entry_addr)
@@ -948,9 +967,9 @@ class UE5ProcessReader:
                     block_ptr = self.read_u64(
                         self.base + pool_rva + self.fname_blocks_offset + block_idx * 8
                     )
-                    if block_ptr and block_ptr >= 0x10000:
+                    if is_valid_user_address(block_ptr):
                         self._fname_block_cache[block_idx] = block_ptr
-                if not block_ptr or block_ptr < 0x10000:
+                if not is_valid_user_address(block_ptr):
                     return ""
                 entry_addr = block_ptr + entry_offset
                 header = self.read_u16(entry_addr)
@@ -992,13 +1011,13 @@ class UE5ProcessReader:
                 cur = self.read_u64(sc_status + child_props_off)
             except OSError:
                 continue
-            if not cur or cur < 0x10000:
+            if not is_valid_user_address(cur):
                 continue
 
             found_here: dict[str, int] = {}
             visited: set[int] = set()
             for _ in range(128):
-                if not cur or cur < 0x10000 or cur in visited:
+                if not is_valid_user_address(cur) or cur in visited:
                     break
                 visited.add(cur)
                 try:
@@ -1044,11 +1063,11 @@ class UE5ProcessReader:
             raw_chunk = self.read_bytes(cptr, count_in_chunk * item_stride)
             for idx in range(count_in_chunk):
                 obj = struct.unpack_from("<Q", raw_chunk, idx * item_stride + 8)[0]
-                if obj < MIN_USER_ADDRESS or obj > MAX_USER_ADDRESS:
+                if not is_valid_user_address(obj, 32):
                     continue
                 try:
                     hdr = self.read_bytes(obj, 32)
-                except OSError:
+                except (OSError, OverflowError):
                     continue
                 flags, _, cls_ptr, comp_idx, number = struct.unpack_from("<IiQII", hdr, 8)
                 if flags & dead_flags:
@@ -1063,7 +1082,7 @@ class UE5ProcessReader:
         if not uclass_ptr:
             seen_cls: set[int] = set()
             for _, cls_ptr, _, _ in raw_uobjects[:512]:
-                if not cls_ptr or cls_ptr < 0x10000 or cls_ptr in seen_cls:
+                if not is_valid_user_address(cls_ptr) or cls_ptr in seen_cls:
                     continue
                 seen_cls.add(cls_ptr)
                 if self.calibrate_fname_pool(cls_ptr, "Class", exact=True) is not None:
@@ -1153,7 +1172,7 @@ class UE5ProcessReader:
             for idx in range(count_in_chunk):
                 # In UE 5.8, FUObjectItem (24 bytes) stores Flags at +0x00..+0x07 and UObject* at +0x08
                 obj = struct.unpack_from("<Q", raw_chunk, idx * item_stride + 8)[0]
-                if obj < MIN_USER_ADDRESS or obj > MAX_USER_ADDRESS:
+                if not is_valid_user_address(obj, 40):
                     continue
                 # Quick header read: vtable(8) + flags(4) + idx(4) + class(8) + fname(8) + outer(8) = 40 bytes
                 try:

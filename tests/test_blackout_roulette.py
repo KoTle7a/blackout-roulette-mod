@@ -138,14 +138,31 @@ class BlackoutRouletteTests(unittest.TestCase):
     def test_invalid_read_addresses_do_not_overflow(self) -> None:
         reader = object.__new__(um.UE5ProcessReader)
         reader._linux_fd = 1
-        with mock.patch.object(os, "pread", side_effect=AssertionError("pread must not be called")):
+        with (
+            mock.patch.object(um, "kernel32", None),
+            mock.patch.object(os, "pread", create=True, side_effect=AssertionError("pread must not be called")),
+        ):
             for bad_addr in (-8, 0, um.MIN_USER_ADDRESS - 1, 0x7FFFFFFFFFFFFFF8, 0xFFFFFFFFFFFFFFFF):
                 with self.assertRaises(OSError):
                     reader.read_bytes(bad_addr, 8)
 
-            # A read crossing the canonical user-space boundary must be rejected as well.
+            # A read crossing the canonical user-space boundary or with negative size must be rejected.
             with self.assertRaises(OSError):
                 reader.read_bytes(um.MAX_USER_ADDRESS - 3, 8)
+            with self.assertRaises(OSError):
+                reader.read_bytes(um.MIN_USER_ADDRESS, -1)
+
+        with (
+            mock.patch.object(um, "kernel32", None),
+            mock.patch.object(
+                os,
+                "pread",
+                create=True,
+                side_effect=OverflowError("Python int too large to convert to C long"),
+            ),
+        ):
+            with self.assertRaises(OSError):
+                reader.read_bytes(0x40000, 8)
 
         class _GarbageReader:
             superstruct_offset = 0x40
@@ -1486,6 +1503,71 @@ class BlackoutRouletteTests(unittest.TestCase):
         self.assertIsNotNone(res)
         self.assertTrue(any("Screen capture is unavailable" in line for line in logs))
         self.assertFalse(any("timed out" in line for line in logs))
+
+    def test_root_launcher_error_and_subreaper(self) -> None:
+        import ctypes
+        import platform_compat as pc
+
+        with mock.patch.object(pc, "IS_LINUX", False):
+            self.assertIsNone(pc.root_launcher_error())
+            self.assertFalse(pc.enable_child_subreaper())
+
+        with (
+            mock.patch.object(pc, "IS_LINUX", True),
+            mock.patch.object(os, "geteuid", create=True, return_value=1000),
+        ):
+            self.assertIsNone(pc.root_launcher_error())
+
+        with (
+            mock.patch.object(pc, "IS_LINUX", True),
+            mock.patch.object(os, "geteuid", create=True, return_value=0),
+            mock.patch.dict(os.environ, {"SUDO_USER": "alice", "USER": "root"}, clear=False),
+        ):
+            msg = pc.root_launcher_error()
+            self.assertIsNotNone(msg)
+            self.assertIn("alice", msg)
+            self.assertIn("chown -R alice:", msg)
+
+        with (
+            mock.patch.object(pc, "IS_LINUX", True),
+            mock.patch.object(os, "geteuid", create=True, return_value=0),
+            mock.patch.dict(os.environ, {"SUDO_USER": "", "USER": "root"}, clear=False),
+        ):
+            msg = pc.root_launcher_error()
+            self.assertIsNotNone(msg)
+            self.assertNotIn("root:root", msg)
+            self.assertIn("your desktop user", msg)
+
+        calls: list[tuple[int, int, int, int, int]] = []
+
+        class _FakePrctl:
+            def __call__(self, option: int, a2: int, a3: int, a4: int, a5: int) -> int:
+                calls.append((option, a2, a3, a4, a5))
+                return 0
+
+        class _FakeLibc:
+            def __init__(self) -> None:
+                self.prctl = _FakePrctl()
+
+        with (
+            mock.patch.object(pc, "IS_LINUX", True),
+            mock.patch.object(ctypes, "CDLL", return_value=_FakeLibc()),
+        ):
+            self.assertTrue(pc.enable_child_subreaper())
+        self.assertEqual(calls, [(pc.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)])
+
+    def test_linux_pid_alive_treats_zombie_as_dead(self) -> None:
+        with (
+            mock.patch.object(os, "kill", return_value=None),
+            mock.patch.object(Path, "read_text", return_value="123 (wine64-preloade) Z 1 1 1 0 -1 4194304"),
+        ):
+            self.assertFalse(um._linux_pid_alive(123))
+
+        with (
+            mock.patch.object(os, "kill", return_value=None),
+            mock.patch.object(Path, "read_text", return_value="123 (wine64-preloade) S 1 1 1 0 -1 4194304"),
+        ):
+            self.assertTrue(um._linux_pid_alive(123))
 
 
 if __name__ == "__main__":
