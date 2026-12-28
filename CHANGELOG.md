@@ -2,6 +2,15 @@
 
 All notable changes to **Blackout Roulette** will be documented in this file.
 
+## [1.0.0] - 2026-12-28
+
+- Added a standalone Windows launcher and a small Python edition. Both archives build game-specific data locally on first use.
+- Simplified the home screen to name, match length and a single start or stop action. Settings include language, game locations, dialogue, gloves, repeat play, transition testing and rebuilding.
+- Separated the mod's Buckshot progress, unlocks and statistics from the original slots. The first game receives its language through a launch argument.
+- Added verified save snapshots, rollback across save locations and clean cancellation during a crossover.
+- Added pack directory checks, sprite and audio validation, and support for repairing incomplete builds.
+- Hardened Linux Proton memory access (`PR_SET_CHILD_SUBREAPER`, non-root launcher guard, and canonical address bounds checks contributed by [@ArThirtyFour](https://github.com/ArThirtyFour) in [#2](https://github.com/KoTle7a/blackout-roulette-mod/pull/2)).
+
 ## [0.0.4] - 2026-12-13
 
 ### Visual Improvements

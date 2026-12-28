@@ -280,6 +280,7 @@ def _attach_ue5_reader(
     process_name: str,
     startup_timeout_s: float,
     log: Callable[[str], None],
+    check_cancel: Callable[[], None] = lambda: None,
 ) -> tuple[UE5ProcessReader, int]:
     """Attach to Game 1, resolve UE5 RVAs via signature scan, and fail fast on WinError 5."""
     deadline = time.monotonic() + startup_timeout_s
@@ -289,6 +290,7 @@ def _attach_ue5_reader(
     rva_cache: dict[int, tuple[list[int], set[int], list[int]]] = {}
 
     while time.monotonic() < deadline:
+        check_cancel()
         pids = newest_pids_first(find_pids_by_name(process_name))
         if not pids:
             access_denied_since = None
@@ -321,7 +323,6 @@ def _attach_ue5_reader(
         r: UE5ProcessReader | None = None
         try:
             r = UE5ProcessReader(pid, base)
-            access_denied_since = None
             if hasattr(r, "resolve_runtime_rvas"):
                 if pid in rva_cache:
                     gu_cands, gu_scanned, fn_cands = rva_cache[pid]
@@ -340,6 +341,7 @@ def _attach_ue5_reader(
                     )
 
             obj_ptr, num_el = r.get_guobject_array_info()
+            access_denied_since = None
             if obj_ptr and num_el > 5000:
                 mode = getattr(r, "discovery_mode", "static")
                 gu_rva = getattr(r, "rva_guobject_array", 0)
@@ -377,10 +379,16 @@ def _calibrate_reader_classes(
     reader: UE5ProcessReader,
     process_name: str,
     log: Callable[[str], None] | None = None,
+    check_cancel: Callable[[], None] = lambda: None,
+    timeout_s: float = 60.0,
 ) -> tuple[int, int, int, int, int] | None:
     """Resolve required BCS_* UClass pointers and calibrate SuperStruct / FNamePool / property offsets."""
     sc_status = sc_player = sc_bartender = sc_drinker = sc_death_widget = 0
+    deadline = time.monotonic() + timeout_s
     while not (sc_status and sc_player and sc_bartender and sc_drinker):
+        check_cancel()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Could not identify Game 1 classes. Check the installed game version.")
         if not find_pids_by_name(process_name):
             return None
         if hasattr(reader, "resolve_required_classes"):
@@ -435,12 +443,13 @@ def wait_for_player_blackout(
     on_armed: Callable[[], None] | None = None,
     suppressed_comp_addrs: set[int] | None = None,
     log: Callable[[str], None] = print,
+    check_cancel: Callable[[], None] = lambda: None,
 ) -> DrinkerStatusSnapshot | None:
     """Block until the player loses by alcohol overdose, or return None if the game exits normally."""
-    reader, attached_pid = _attach_ue5_reader(process_name, startup_timeout_s, log)
+    reader, attached_pid = _attach_ue5_reader(process_name, startup_timeout_s, log, check_cancel)
 
     try:
-        calibrated = _calibrate_reader_classes(reader, process_name, log=log)
+        calibrated = _calibrate_reader_classes(reader, process_name, log, check_cancel, startup_timeout_s)
         if calibrated is None:
             return None
         sc_status, sc_player, sc_bartender, sc_drinker, sc_death_widget = calibrated
@@ -465,12 +474,14 @@ def wait_for_player_blackout(
             effective_luma_probe = sample_luma
 
         while True:
+            check_cancel()
             live_pids = newest_pids_first(find_pids_by_name(process_name))
             if not live_pids:
                 if not ever_tracked_components and (time.monotonic() - attached_at) < 15.0:
                     log("[UE5] Process exited during startup; waiting up to 10s for Steam relaunch...")
                     relaunch_deadline = time.monotonic() + 10.0
                     while time.monotonic() < relaunch_deadline:
+                        check_cancel()
                         time.sleep(0.25)
                         live_pids = newest_pids_first(find_pids_by_name(process_name))
                         if live_pids:
@@ -482,11 +493,11 @@ def wait_for_player_blackout(
                 log(f"[UE5] Process PID changed ({attached_pid} -> {live_pids[0]}), re-attaching...")
                 reader.close()
                 try:
-                    reader, attached_pid = _attach_ue5_reader(process_name, startup_timeout_s=30.0, log=log)
+                    reader, attached_pid = _attach_ue5_reader(process_name, 30.0, log, check_cancel)
                 except TimeoutError:
                     log(f"[UE5] {process_name} exited normally.")
                     return None
-                recal = _calibrate_reader_classes(reader, process_name, log=log)
+                recal = _calibrate_reader_classes(reader, process_name, log, check_cancel, startup_timeout_s)
                 if recal is None:
                     return None
                 sc_status, sc_player, sc_bartender, sc_drinker, sc_death_widget = recal
@@ -649,6 +660,7 @@ def wait_for_player_blackout(
                     wait_start = time.monotonic()
 
                     def _should_cancel() -> str | None:
+                        check_cancel()
                         if not find_pids_by_name(process_name):
                             return "game process exited"
                         if (time.monotonic() - wait_start) < min_post_bust_delay_s:

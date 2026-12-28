@@ -25,6 +25,7 @@ import struct
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Callable
 
 from PIL import Image
 
@@ -320,7 +321,7 @@ def build_spritesheet(
             str(total_frames),
             pattern,
         ]
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
         frames = sorted(td_path.glob("frame_*.png"))
         if not frames:
@@ -373,6 +374,7 @@ def extract_all_fam_sprites(
     out_dir: Path | None = None,
     frame_size: int = 384,
     overrides: dict[str, str] | None = None,
+    check_cancel: Callable[[], None] = lambda: None,
 ) -> int:
     pak_path, ffmpeg_exe = _resolve_pak_and_ffmpeg(cfg)
     print(f"[Fam] Parsing PAK index: {pak_path}")
@@ -382,7 +384,9 @@ def extract_all_fam_sprites(
     generated = 0
     with tempfile.TemporaryDirectory(prefix="fam_mp4_") as td:
         td_path = Path(td)
-        for state, defaults in CLIP_PRESETS.items():
+        for index, (state, defaults) in enumerate(CLIP_PRESETS.items(), 1):
+            check_cancel()
+            print(f"[Status] sprites {index}/{len(CLIP_PRESETS)}")
             ov = (overrides or {}).get(state, "").strip()
             candidates = [ov] + defaults if ov else defaults
             mp4_tmp = td_path / f"fam_{state}.mp4"

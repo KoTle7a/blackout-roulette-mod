@@ -721,7 +721,8 @@ class BlackoutRouletteTests(unittest.TestCase):
         from buckshot_patch.patch_rules import PATCH_RULES
         shotgun_gd = "\n".join(p for _, _, p in PATCH_RULES["res://scripts/ShotgunShooting.gd"])
         round_gd = "\n".join(p for _, _, p in PATCH_RULES["res://scripts/RoundManager.gd"])
-        self.assertIn('_play_fam_reaction("nervous"', shotgun_gd)
+        self.assertIn('"nervous"', shotgun_gd)
+        self.assertIn('"cuffed"', shotgun_gd)
         self.assertIn('_play_fam_reaction("smug"', shotgun_gd)
         self.assertIn("BLACKOUT_RESULT_FILE", round_gd)
         self.assertIn('_blackout_report_result_and_exit("win")', round_gd)
@@ -1242,6 +1243,145 @@ class BlackoutRouletteTests(unittest.TestCase):
 
         self.assertIn("bits_per_sample != 8 and bits_per_sample != 16", DEALER_FAM_BLOCK)
         self.assertIn('OS.get_environment("BLACKOUT_SINGLE_ROUND") == "1"', ROUND_SINGLE_WIN_BLOCK)
+
+    def test_fam_dialogue_context_integrity_and_hooks(self) -> None:
+        import ast
+        import re
+        from buckshot_patch.patch_rules import DEALER_FAM_BLOCK, PATCH_RULES
+
+        m = re.search(
+            r"var blackout_fam_lines : Dictionary = (\{.*?\n\})\n\nfunc _ready",
+            DEALER_FAM_BLOCK,
+            re.S,
+        )
+        self.assertIsNotNone(m)
+        fam_lines = ast.literal_eval(m.group(1))
+        fb_m = re.search(r"var fallback_map : Dictionary = (\{.*?\n\t\})", DEALER_FAM_BLOCK, re.S)
+        self.assertIsNotNone(fb_m)
+        fb_map = ast.literal_eval(fb_m.group(1))
+
+        # EN & RU must have full contextual event pools with crisp lines and zero duplicates
+        expected_events = {
+            "greet", "aim", "shoot_player", "shoot_player_sawed", "shoot_self",
+            "hurt", "dealer_self_live", "dealer_meds_bad", "dealer_meds_good",
+            "smug", "player_hit", "player_self_live", "player_meds_bad",
+            "player_low_hp", "player_defeat", "dealer_dodge", "player_blank_dealer",
+            "player_blank_self", "dealer_miss", "player_grab", "nervous",
+            "cuffed", "cuff_break", "cuff_player", "steal_item",
+            "drink", "use_cigs", "use_meds", "use_glass", "use_saw",
+            "use_phone", "use_inverter", "wire_cut", "final_show_repeat",
+            "no_space", "defeat",
+        }
+        for loc in ("EN", "RU"):
+            self.assertEqual(set(fam_lines[loc].keys()), expected_events)
+            for ev, arr in fam_lines[loc].items():
+                self.assertTrue(len(arr) >= 1, f"Empty {loc}.{ev}")
+                self.assertEqual(len(arr), len(set(arr)), f"Duplicate in {loc}.{ev}")
+
+        # All 17 locales must be valid, crisp (<= 64 chars), and never map cigs/meds/saw to drink
+        for loc, evs in fam_lines.items():
+            for ev, arr in evs.items():
+                for line in arr:
+                    self.assertTrue(line.strip(), f"Blank line in {loc}.{ev}")
+                    self.assertLessEqual(len(line), 64, f"Too long line in {loc}.{ev}: {line}")
+                    self.assertNotIn('"', line)
+                    self.assertNotIn("\n", line)
+            for key in expected_events:
+                if key not in evs:
+                    self.assertIn(key, fb_map, f"Unmapped fallback key {loc}.{key}")
+                    mapped = fb_map[key]
+                    if mapped != "":
+                        self.assertIn(mapped, evs, f"Fallback target missing: {loc}.{key}->{mapped}")
+                        if key in ("use_cigs", "use_meds", "use_saw", "use_glass", "use_phone", "use_inverter"):
+                            self.assertNotEqual(mapped, "drink", f"{key} must not fall back to beer lines")
+
+        # Verify key bug fixes in patch rules
+        dealer_rules = "\n".join(p for _, _, p in PATCH_RULES["res://scripts/DealerIntelligence.gd"])
+        dialogue_rules = "\n".join(p for _, _, p in PATCH_RULES["res://scripts/DialogueManager.gd"])
+        self.assertIn('"use_cigs"', dealer_rules)
+        self.assertIn('"use_meds"', dealer_rules)
+        self.assertIn('"use_saw"', dealer_rules)
+        self.assertIn('"use_inverter"', dealer_rules)
+        self.assertIn('"cuff_player"', dealer_rules)
+        self.assertIn('"cuff_break"', dealer_rules)
+        self.assertIn('"steal_item"', dealer_rules)
+        self.assertIn('"shoot_player_sawed"', dealer_rules)
+        self.assertNotIn('dealerWantsToUse == "beer" or dealerWantsToUse == "cigarettes"', dealer_rules)
+        self.assertNotIn('if blackout_fam_sprite != null:\n\t\t_hide_original_dealer_meshes()\n\t\t_play_fam_reaction("hurt"', dealer_rules)
+        self.assertIn("res://scripts/ItemInteraction.gd", PATCH_RULES)
+        self.assertIn("res://scripts/MedicineManager.gd", PATCH_RULES)
+        self.assertIn("res://scripts/HealthCounter.gd", PATCH_RULES)
+        self.assertIn("res://scripts/DefibCutter.gd", PATCH_RULES)
+        self.assertIn("res://scripts/ItemManager.gd", PATCH_RULES)
+        # DialogueManager must size backdrop from measured font metrics without resetting scale
+        self.assertNotIn("if(dialogueUI_backdrop.scale != origscale_backdrop): dialogueUI_backdrop.scale = origscale_backdrop", dialogue_rules)
+        self.assertNotIn("else: dialogueUI_backdrop.scale = origscale_backdrop", dialogue_rules)
+        self.assertIn("font.get_string_size", dialogue_rules)
+        self.assertIn("dialogueUI_backdrop.scale = Vector2.ONE", dialogue_rules)
+        self.assertIn("blackout_orig_backdrop_size", dialogue_rules)
+        self.assertIn("dialogueUI_backdrop.size = Vector2.ZERO", dialogue_rules)
+        self.assertIn("use_glass", dialogue_rules)
+        self.assertNotIn("♡", DEALER_FAM_BLOCK)
+        self.assertIn('blackout_prev_hp_opp <= 0 and blackout_fam_last_line_event == "defeat"', DEALER_FAM_BLOCK)
+        round_rules = "\n".join(p for _, _, p in PATCH_RULES["res://scripts/RoundManager.gd"])
+        self.assertIn('dealerAI.blackout_fam_last_line_event != "defeat"', round_rules)
+
+        # Confirm end-to-end rule application if Buckshot Roulette.exe is installed locally
+        cfg = launcher.load_config(ROOT_DIR / "config.json")
+        br_exe = Path(cfg["games"]["buckshot_roulette"]["exe_path"])
+        if br_exe.is_file():
+            sys.path.insert(0, str(ROOT_DIR / "tools"))
+            from pck_patcher import parse_embedded_pck
+            from buckshot_patch.patch_rules import apply_script_patches
+            _, _, _, _, entries = parse_embedded_pck(br_exe)
+            emap = {e["path"]: e for e in entries}
+            with br_exe.open("rb") as f:
+                for res_path in PATCH_RULES:
+                    e = emap[res_path]
+                    f.seek(e["abs_offset"])
+                    orig = f.read(e["size"]).decode("utf-8")
+                    patched = apply_script_patches(res_path, orig)
+                    self.assertNotEqual(patched, orig, f"Patch made no change to {res_path}")
+
+    def test_crossover_resumes_game1_on_launch_error(self) -> None:
+        cfg = launcher.load_config(ROOT_DIR / "config.json")
+        resumed: list[tuple[list[int], list[int]]] = []
+
+        def fake_overlay(**kwargs):
+            kwargs["on_blackout_reached"]()
+
+        with (
+            mock.patch.object(launcher, "_find_game1_monitor_rect", return_value=None),
+            mock.patch.object(launcher, "suspend_game1", return_value=([111], [222])),
+            mock.patch.object(launcher, "launch_buckshot_process", side_effect=OSError("boom")),
+            mock.patch.object(launcher, "run_transition_overlay", side_effect=fake_overlay),
+            mock.patch.object(launcher, "resume_game1", side_effect=lambda s, b: resumed.append((s, b))),
+        ):
+            with self.assertRaises(OSError):
+                launcher.run_crossover_transition(
+                    cfg,
+                    ROOT_DIR / "mods" / "buckshot_blackout.pck",
+                    ROOT_DIR / "assets" / "transition.wav",
+                    handle_game1=True,
+                )
+        self.assertEqual(resumed, [([111], [222])])
+
+    def test_return_transition_prefers_newest_game1_pid(self) -> None:
+        cfg = launcher.load_config(ROOT_DIR / "config.json")
+        captured_getter = {}
+
+        def fake_overlay(**kwargs):
+            captured_getter["fn"] = kwargs["target_pid_getter"]
+
+        with (
+            mock.patch.object(launcher, "_find_buckshot_monitor_rect", return_value=None),
+            mock.patch.object(launcher, "_find_game1_monitor_rect", return_value=None),
+            mock.patch.object(launcher, "run_transition_overlay", side_effect=fake_overlay),
+            mock.patch.object(launcher, "find_pids_by_name", return_value=[100, 200]),
+            mock.patch.object(launcher, "newest_pids_first", return_value=[200, 100]),
+        ):
+            launcher.run_return_to_game1_transition(cfg, lambda: None)
+            self.assertEqual(captured_getter["fn"](), 200)
 
     def test_overlay_controller_creates_per_screen_fullscreen_windows(self) -> None:
         from PyQt6.QtCore import QRect

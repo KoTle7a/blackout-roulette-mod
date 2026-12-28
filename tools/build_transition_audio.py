@@ -30,6 +30,7 @@ def _build_synthetic_fallback(ffmpeg: Path, out_wav: Path) -> Path:
         [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error", "-filter_complex", fc, "-map", "[out]", "-ac", "2", "-ar", "44100", str(out_wav)],
         capture_output=True,
         text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if res.returncode != 0:
         raise RuntimeError(f"ffmpeg synthetic audio fallback failed: {res.stderr}")
@@ -104,7 +105,7 @@ def build_transition_wav(root: Path, cfg: dict | None = None) -> Path:
         "-ar", "44100",
         str(out_wav),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if res.returncode != 0:
         raise RuntimeError(f"ffmpeg mix failed: {res.stderr}")
     return out_wav

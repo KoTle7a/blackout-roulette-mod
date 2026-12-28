@@ -16,6 +16,8 @@ def align16(n: int) -> int:
 def parse_embedded_pck(exe_path: Path) -> tuple[int, tuple[int, int, int, int], int, int, list[dict]]:
     """Parse Godot 4 embedded PCK header and entry table from an executable."""
     size = exe_path.stat().st_size
+    if size < 112:
+        raise RuntimeError("Buckshot executable is too small to contain an embedded PCK")
     with exe_path.open("rb") as f:
         f.seek(size - 12)
         tail = f.read(12)
@@ -23,25 +25,33 @@ def parse_embedded_pck(exe_path: Path) -> tuple[int, tuple[int, int, int, int], 
             raise RuntimeError("Embedded GDPC footer not found at end of exe")
         pck_size = struct.unpack("<Q", tail[:8])[0]
         pck_offset = size - 12 - pck_size
+        if pck_size < 100 or pck_offset < 0:
+            raise RuntimeError("Invalid embedded PCK size")
         f.seek(pck_offset)
         if f.read(4) != b"GDPC":
             raise RuntimeError("Invalid GDPC magic at embedded PCK start")
         fmt_ver, maj, min_, patch = struct.unpack("<IIII", f.read(16))
-        if fmt_ver < 2:
+        if fmt_ver != 2:
             raise RuntimeError(f"Unsupported PCK format version {fmt_ver}")
         flags, file_base = struct.unpack("<IQ", f.read(12))
         if flags & 1:
             raise RuntimeError("Encrypted PCK directory is not supported")
+        if flags & 2:
+            file_base += pck_offset
         f.read(64)
         file_count = struct.unpack("<I", f.read(4))[0]
         entries: list[dict] = []
         for _ in range(file_count):
             plen = struct.unpack("<I", f.read(4))[0]
+            if not 0 < plen <= 65536:
+                raise RuntimeError("Invalid embedded PCK path length")
             raw_path = f.read(plen)
             res_path = raw_path.rstrip(b"\x00").decode("utf-8", errors="replace")
             offset, fsize = struct.unpack("<QQ", f.read(16))
             md5 = f.read(16)
             eflags = struct.unpack("<I", f.read(4))[0]
+            if file_base + offset + fsize > size - 12:
+                raise RuntimeError(f"Truncated embedded PCK entry: {res_path}")
             entries.append({
                 "path": res_path,
                 "raw_path": raw_path,
@@ -60,6 +70,8 @@ def build_patched_pck(
     text_patchers: dict[str, object] | None = None,
 ) -> dict:
     """Create a standalone Godot .pck containing all original files plus byte replacements."""
+    if out_pck.resolve() == src_exe.resolve():
+        raise ValueError("The patch output cannot overwrite the game executable")
     _, ver_tuple, flags, _, entries = parse_embedded_pck(src_exe)
     fmt_ver, maj, min_, patch = ver_tuple
 
@@ -125,7 +137,7 @@ def build_patched_pck(
             rel_cursor = rel_offset + new_size
 
         out_pck.parent.mkdir(parents=True, exist_ok=True)
-        tmp_pck = out_pck.with_name(out_pck.name + ".tmp")
+        tmp_pck = out_pck.with_name(f"{out_pck.name}.{os.getpid()}.tmp")
         try:
             with tmp_pck.open("wb") as f_out:
                 f_out.write(b"GDPC")
@@ -179,6 +191,31 @@ def build_patched_pck(
         "replaced_count": replaced_count,
         "pck_bytes": out_pck.stat().st_size,
     }
+
+
+def standalone_pck_complete(pck_path: Path) -> bool:
+    """Fast startup check of the directory and payload bounds, without rehashing the game."""
+    size = pck_path.stat().st_size
+    try:
+        with pck_path.open("rb") as f:
+            magic, fmt, flags, base, count = struct.unpack("<4sI12xIQ64xI", f.read(100))
+            if magic != b"GDPC" or fmt != 2 or flags & 3 or not 100 < base <= size:
+                return False
+            if not 0 < count <= (base - 100) // 40:
+                return False
+            end = 0
+            for _ in range(count):
+                length, = struct.unpack("<I", f.read(4))
+                if not 0 < length <= 65536 or f.tell() + length + 36 > base:
+                    return False
+                f.seek(length, 1)
+                offset, length = struct.unpack("<QQ20x", f.read(36))
+                if offset != align16(end):
+                    return False
+                end = offset + length
+            return align16(f.tell()) == base and base + end == size
+    except struct.error:
+        return False
 
 
 def verify_standalone_pck(pck_path: Path) -> tuple[int, int]:

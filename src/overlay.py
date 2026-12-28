@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -12,7 +13,7 @@ try:
 except ImportError:
     winsound = None  # type: ignore[assignment]
 
-from PyQt6.QtCore import QEasingCurve, QObject, QPoint, QRect, QTimer, QUrl, QVariantAnimation, Qt
+from PyQt6.QtCore import QEasingCurve, QEventLoop, QObject, QPoint, QRect, QTimer, QUrl, QVariantAnimation, Qt
 from PyQt6.QtGui import QColor, QGuiApplication, QPalette, QScreen
 from PyQt6.QtWidgets import QApplication, QWidget
 
@@ -341,8 +342,8 @@ class _BlackoutOverlayController(QObject):
             stale.deleteLater()
 
         self.windows = next_windows
-        if self._audio_host is None and self.windows:
-            self._audio_host = self.windows[0]
+        if self._audio_host not in self.windows:
+            self._audio_host = self.windows[0] if self.windows else None
 
     def show_all(self) -> None:
         self.sync_screens(force_show=True)
@@ -432,6 +433,7 @@ def run_transition_overlay(
     target_monitor_rects: list[tuple[int, int, int, int]] | None = None,
     target_screen_indices: list[int] | None = None,
     include_primary_screen: bool = False,
+    check_cancel: Callable[[], None] = lambda: None,
 ) -> None:
     """Show black overlay on involved display(s), invoke handoff when opaque, wait for target window, then fade out."""
     app = QApplication.instance() or QApplication([])
@@ -441,16 +443,14 @@ def run_transition_overlay(
         include_primary_screen=include_primary_screen,
     )
     overlay = _BlackoutOverlayController(app=app, bg_hex=bg_hex, target_screens=target_screens)
-    overlay.show_all()
-    overlay.play_audio(audio_file)
-
+    loop = QEventLoop()
     callback_error: list[BaseException] = []
     state = {
         "target_pid": None,
         "min_hold_done": False,
         "window_ready": False,
         "fading_out": False,
-        "elapsed_wait_ms": 0,
+        "started": None,
     }
 
     def _resolve_target_hwnd() -> int | None:
@@ -479,20 +479,29 @@ def run_transition_overlay(
         restore_and_focus_window(hwnd)
         overlay.raise_all()
 
-        def _finish_fade() -> None:
-            overlay.close_all()
-            app.quit()
-
-        overlay.fade_to(0.0, fade_out_ms, on_finished=_finish_fade)
+        overlay.fade_to(0.0, fade_out_ms, on_finished=loop.quit)
 
     poll_timer = QTimer()
     poll_timer.setInterval(50)
 
+    def guarded(callback):
+        # Exceptions escaping a PyQt slot can abort the process with Game 1 frozen.
+        def call() -> None:
+            try:
+                check_cancel()
+                callback()
+            except BaseException as exc:
+                callback_error.append(exc)
+                loop.quit()
+        return call
+
     def poll_target_window() -> None:
-        state["elapsed_wait_ms"] += 50
-        if not state["fading_out"]:
-            overlay.sync_screens(force_show=False)
-            overlay.raise_all()
+        if state["started"] is None or state["fading_out"]:
+            return
+        elapsed_ms = (time.monotonic() - state["started"]) * 1000
+        state["min_hold_done"] = elapsed_ms >= hold_min_ms
+        overlay.sync_screens(force_show=False)
+        overlay.raise_all()
         if not state["window_ready"]:
             if _resolve_target_hwnd():
                 if ready_check is None or ready_check():
@@ -502,37 +511,32 @@ def run_transition_overlay(
                 and not window_tools_available()
                 and state["target_pid"]
                 and process_alive(state["target_pid"])
+                and (ready_check is None or ready_check())
             ):
                 # Wayland without xdotool/wmctrl: assume the process is on screen.
                 state["window_ready"] = True
-        if state["elapsed_wait_ms"] >= max_wait_ms:
+        if elapsed_ms >= max_wait_ms:
             state["window_ready"] = True
-        if state["window_ready"] and state["min_hold_done"]:
-            poll_timer.stop()
-            maybe_begin_fade_out()
-
-    poll_timer.timeout.connect(poll_target_window)
-
-    def after_fade_in() -> None:
-        try:
-            state["target_pid"] = on_blackout_reached()
-        except BaseException as exc:
-            callback_error.append(exc)
-            poll_timer.stop()
-            overlay.close_all()
-            app.quit()
-            return
-        overlay.sync_screens(force_show=False)
-        overlay.raise_all()
-        QTimer.singleShot(hold_min_ms, _mark_min_hold)
-        poll_timer.start()
-
-    def _mark_min_hold() -> None:
-        state["min_hold_done"] = True
         maybe_begin_fade_out()
 
-    overlay.fade_to(1.0, fade_in_ms, on_finished=after_fade_in)
-    app.exec()
+    poll_timer.timeout.connect(guarded(poll_target_window))
+
+    def after_fade_in() -> None:
+        state["target_pid"] = on_blackout_reached()
+        state["started"] = time.monotonic()
+        overlay.sync_screens(force_show=False)
+        overlay.raise_all()
+
+    try:
+        overlay.show_all()
+        overlay.play_audio(audio_file)
+        poll_timer.start()
+        overlay.fade_to(1.0, fade_in_ms, on_finished=guarded(after_fade_in))
+        if not callback_error:
+            loop.exec()
+    finally:
+        poll_timer.stop()
+        overlay.close_all()
     if callback_error:
         raise callback_error[0]
 

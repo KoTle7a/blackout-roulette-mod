@@ -12,6 +12,10 @@ Thank you for your interest in contributing!
    ```
 4. **Preserve Windows `.bat` CRLF endings**: `.gitattributes` handles this automatically.
 
+## Packaging
+
+Run `py tools/build_release.py --windows` on 64-bit Windows with the development dependencies installed. This writes the Python ZIP and the standalone Windows ZIP to `dist/`. For a Python-only archive, run `python3 tools/build_release.py`. The builder copies an explicit file list into clean staging folders and validates the archives. Do not zip a working installation.
+
 ## Reporting Bugs
 
 Please open an issue using the Bug Report template and attach the output of:

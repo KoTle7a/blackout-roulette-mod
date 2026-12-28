@@ -1,21 +1,32 @@
 # Blackout Roulette
 
-![Version](https://img.shields.io/badge/version-0.0.4-crimson)
+![Version](https://img.shields.io/badge/version-1.0.0-crimson)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20(Proton)-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 A fan-made crossover mod that seamlessly connects **Drunken Goddess Reflux** (`PUKEY GODDESS SHOT TRICK`, UE 5.8) and **Buckshot Roulette** (Godot 4.1.1).
 
-Pass out from drinking in *Drunken Goddess Reflux* → wake up at the table in *Buckshot Roulette* facing **Famm (Femme Soule)** instead of the Dealer. Win all 3 rounds to restore your pre-bust save and return to the bar; lose and wake back up right at your defeat moment in the first game.
+Pass out from drinking in *Drunken Goddess Reflux* → wake up at the table in *Buckshot Roulette* facing **Famm (Femme Soule)** instead of the Dealer. Win the selected match to restore your pre-bust save and return to the bar. If you lose, the mod resumes the first game at the moment of defeat.
 
 > **Disclaimer:** Unofficial fan-made mod, not affiliated with the developers or publishers of either game. This repository contains **zero copyrighted game code or assets** — all script patches (`src/buckshot_patch/patch_rules.py`), Famm spritesheets, and transition audio are applied/generated locally on your PC from your own legally installed copies of both games on first launch.
 
 <img width="640" height="360" alt="blackout_crossover_github_under10mb" src="https://github.com/user-attachments/assets/edc8e04b-03ef-4e9a-9319-61702d3acf32" />
 
+## Быстрый запуск на Windows
+
+1. Установите обе игры в Steam. Закройте Buckshot Roulette и оставьте Steam запущенным.
+2. Распакуйте **BlackoutRoulette-1.0.0-Windows-x64.zip** целиком в папку с правом записи. Сохраните папку `_internal` рядом с `BlackoutRoulette.exe`.
+3. Откройте **BlackoutRoulette.exe**. Если игра не найдена, нажмите **Указать игру** и выберите её исполняемый файл.
+4. Введите имя до шести символов, выберите один или три раунда и нажмите **Играть**. Дождитесь окончания первой сборки.
+
+Лаунчер сам создаст патч, анимации и звук из установленных копий игр. Python и FFmpeg уже входят в Windows-сборку. Понадобится место для локального патча размером около 740 МБ и временных файлов. После обновления игры откройте **Настройки → Пересобрать мод**.
+
+При остановке мода матч за столом закрывается. Приостановленная первая игра продолжает работу. Чтобы передать мод другому игроку, отправьте исходный ZIP. После запуска распакованная папка содержит локальные данные игр и резервные копии.
+
 ## Features / Возможности
 
-- **User-friendly GUI Launcher:** double-click `BlackoutRoulette.bat` on Windows or run `./BlackoutRoulette.sh` on Linux to auto-detect both games, customize your table name and match mode, and start playing.
+- **User-friendly GUI Launcher:** open `BlackoutRoulette.exe` on Windows or run `./BlackoutRoulette.sh` on Linux to auto-detect both games, customize your table name and match mode, and start playing.
 - **Cross-platform orchestration:** Windows runs both games natively; Linux runs *Drunken Goddess Reflux* through **Proton** and uses the **native Linux build** of *Buckshot Roulette* when available.
 - **Non-invasive UE5 memory listener:** detects player blackout (`bBusted` / alcohol overflow) without modifying *Drunken Goddess Reflux* binaries, suppresses draws/false triggers, and waits for the natural black-screen fade.
 - **Zero-flicker crossover & return:** freezes *Drunken Goddess Reflux* (`NtSuspendProcess` on Windows, `SIGSTOP` on Linux), covers the active game display(s) with a DPI-aware fullscreen black overlay + defibrillator audio without blacking out unrelated monitors, and returns seamlessly without flashing the desktop.
@@ -27,7 +38,7 @@ Pass out from drinking in *Drunken Goddess Reflux* → wake up at the table in *
   - Non-repeating shuffle-bag dialogue lines across all **17 languages** supported by *Buckshot Roulette*, with a higher-pitched feminine dialogue voice.
 - **Two-way outcome loop:**
   - **Lose in Buckshot Roulette:** unfreezes *Drunken Goddess Reflux* directly at the defeat moment.
-  - **Win all 3 rounds:** restores your pre-bust save backup and returns you to the bar.
+  - **Win a 1- or 3-round match:** restores your pre-bust save backup and returns you to the bar.
 
 ## Tested Game Versions / Проверенные версии игр
 
@@ -39,7 +50,7 @@ Pass out from drinking in *Drunken Goddess Reflux* → wake up at the table in *
 
 ### Windows
 - **Windows 10 / 11 (64-bit)**
-- **Python 3.10+** (check *Add Python to PATH* during install)
+- The Windows x64 ZIP includes Python and FFmpeg. The optional Python ZIP requires **64-bit Python 3.10+** on PATH.
 - Legally installed copies of **Drunken Goddess Reflux** and **Buckshot Roulette** (Steam)
 
 ### Linux
@@ -53,17 +64,12 @@ Pass out from drinking in *Drunken Goddess Reflux* → wake up at the table in *
 
 ## Quick Start / Быстрый старт
 
-1. Download the latest release zip from [**Releases**](https://github.com/KoTle7a/blackout-roulette-mod/releases) (or clone [this repository](https://github.com/KoTle7a/blackout-roulette-mod)) and extract it to any folder.
-2. Make sure **Steam** is running.
-3. Start the launcher:
-   - **Windows:** double-click **`BlackoutRoulette.bat`**.
-   - **Linux:** run **`./BlackoutRoulette.sh`** (first `chmod +x BlackoutRoulette.sh` if your archive manager dropped the bit).
-4. Press **ИГРАТЬ / PLAY**.
+1. Extract the entire release ZIP to a writable folder.
+2. Install both games in Steam. Keep Steam running and close Buckshot Roulette.
+3. On Windows, open **BlackoutRoulette.exe** and keep `_internal` beside it. In the Python edition, run **BlackoutRoulette.bat** on Windows or **./BlackoutRoulette.sh** on Linux.
+4. Set your name and select one or three rounds. Press **PLAY**. If discovery fails, use **Settings** to select each game executable.
 
-On first run, the launcher will automatically:
-1. Install Python dependencies (`PyQt6`, `Pillow`, `imageio-ffmpeg`).
-2. Create `config.json` from `config.example.json` and auto-detect both games via Steam libraries / Proton prefixes / common folders (or let you pick them with *Browse...*).
-3. Build `mods/buckshot_blackout.pck`, extract Famm spritesheets into `assets/fam_dealer/`, and mix `assets/transition.wav` locally from your installed games.
+The launcher builds the local pack, animations and sound from your installations. It keeps the original Buckshot Roulette save slots separate from the mod. **Stop mod** closes the mod's table and resumes a suspended first game. Share only the original release ZIP, since the used installation now includes local game files and backups.
 
 ### Linux: memory access (ptrace)
 
@@ -87,7 +93,7 @@ sudo sysctl --system
 
 `--test-transition` does not need memory access and works without this step.
 
-## CLI Commands / Команды консоли
+## CLI Commands / Команды консоли (Python)
 
 ```bat
 :: Windows
@@ -127,4 +133,4 @@ python3 tools/env_check.py
 - **Linux: `wine: '.../pfx' is not owned by you`**: the launcher was started with `sudo`. Run it as your desktop user (`./BlackoutRoulette.sh`); Proton cannot use a prefix owned by another account.
 - **Linux: `Proton was not found`**: install/update Proton in Steam (`Steam → Settings → Compatibility`), or set `tools.proton_path` to `.../steamapps/common/Proton 11.0/proton`.
 - **Cannot read Game 1 memory on Windows:** If *Drunken Goddess Reflux* is running as Administrator, launch `BlackoutRoulette.bat` as Administrator too.
-- **Buckshot Roulette updated on Steam:** Click **Пересобрать патч** in the launcher (or run `--rebuild-pck`).
+- **Buckshot Roulette updated on Steam:** Choose **Settings → Rebuild mod** or run `--rebuild-only` from the Python edition.

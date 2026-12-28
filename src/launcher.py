@@ -1,22 +1,25 @@
 """Main orchestrator launcher for the Blackout Roulette crossover mod."""
 
 import argparse
-import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import wave
 from pathlib import Path
 
+from PyQt6.QtCore import QLockFile
+
 SRC_DIR = Path(__file__).resolve().parent
-ROOT_DIR = SRC_DIR.parent
-TOOLS_DIR = ROOT_DIR / "tools"
+TOOLS_DIR = SRC_DIR.parent / "tools"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+from mod_config import FROZEN, ROOT_DIR, read_config, write_config
 from overlay import (
     find_target_window,
     find_visible_window_for_pid,
@@ -28,8 +31,10 @@ from path_resolver import (
     compatdata_dir,
     default_steam_common_dir,
     find_proton_path,
+    game_binary_valid,
     normalize_rel_path,
     resolve_runtime_paths,
+    shipping_for,
     steam_client_root,
 )
 from platform_compat import (
@@ -54,6 +59,25 @@ from ue5_memory import (
     terminate_pids,
 )
 
+_stop = threading.Event()
+
+
+class LaunchCancelled(Exception):
+    """The GUI requested a clean shutdown."""
+
+
+def _watch_parent() -> None:
+    # QProcess closes its input pipe on Stop, window close or parent exit.
+    try:
+        os.read(0, 1)
+    finally:
+        _stop.set()
+
+
+def check_cancel() -> None:
+    if _stop.is_set():
+        raise LaunchCancelled()
+
 
 def _game_command(
     cfg: dict,
@@ -65,8 +89,8 @@ def _game_command(
     """Build a native command on Windows or a Proton command for Wine .exe files on Linux."""
     env = os.environ.copy()
     if appid:
-        env.setdefault("SteamAppId", str(appid))
-        env.setdefault("SteamGameId", str(appid))
+        env["SteamAppId"] = str(appid)
+        env["SteamGameId"] = str(appid)
     if extra_env:
         env.update(extra_env)
     exe_path = Path(exe_path)
@@ -80,27 +104,22 @@ def _game_command(
         )
     env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(steam_client_root())
     env["STEAM_COMPAT_DATA_PATH"] = str(compatdata_dir(appid))
-    env["SteamAppId"] = str(appid)
-    env["SteamGameId"] = str(appid)
     return [str(proton), "run", str(exe_path), *extra_args], env
 
 
 def load_config(config_path: Path) -> dict:
+    cfg = read_config(config_path)
     if not config_path.is_file():
-        example = ROOT_DIR / "config.example.json"
-        if example.is_file():
-            config_path.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
-            print(f"[Setup] Created {config_path.name} from config.example.json")
-    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        write_config(config_path, cfg)
     return resolve_runtime_paths(cfg, ROOT_DIR)
 
 
-def _prompt_missing_game_paths(cfg: dict, config_path: Path, need_game1: bool = True) -> None:
+def _prompt_missing_game_paths(cfg: dict, config_path: Path, need_game1: bool = True, need_game2: bool = True) -> None:
     """If auto-detection didn't find Game 1 or Buckshot exe on a new PC, ask once and save."""
     g1 = cfg["games"]["drunken_goddess_reflux"]
     br = cfg["games"]["buckshot_roulette"]
-    missing_g1 = need_game1 and not Path(str(g1.get("launcher_exe", ""))).is_file()
-    missing_g2 = not Path(str(br.get("exe_path", ""))).is_file()
+    missing_g1 = need_game1 and not game_binary_valid(Path(g1["launcher_exe"]), 1)
+    missing_g2 = need_game2 and not game_binary_valid(Path(br["exe_path"]), 2)
     if not (missing_g1 or missing_g2):
         return
 
@@ -122,14 +141,10 @@ def _prompt_missing_game_paths(cfg: dict, config_path: Path, need_game1: bool = 
                 str(Path.home()),
                 "Executable (*.exe)",
             )
-            if chosen:
+            if chosen and game_binary_valid(Path(chosen), 1):
                 p = Path(chosen)
                 g1["launcher_exe"] = str(p)
-                ship = p.parent / "PUKEY_GODDESS_SHOT_TRICK" / "Binaries" / "Win64" / "PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe"
-                if ship.is_file():
-                    g1["shipping_exe"] = str(ship)
-                elif not Path(str(g1.get("shipping_exe", ""))).is_file():
-                    g1["shipping_exe"] = str(p)
+                g1["shipping_exe"] = str(shipping_for(p))
                 updated = True
         if missing_g2:
             QMessageBox.information(
@@ -144,14 +159,14 @@ def _prompt_missing_game_paths(cfg: dict, config_path: Path, need_game1: bool = 
                 str(default_steam_common_dir()),
                 "Executable (*.exe *.x86_64)",
             )
-            if chosen:
+            if chosen and game_binary_valid(Path(chosen), 2):
                 br["exe_path"] = str(Path(chosen))
                 updated = True
     except Exception:
         pass
 
     if updated:
-        config_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        write_config(config_path, cfg)
         print(f"[Setup] Saved discovered game paths -> {config_path}")
 
 
@@ -184,14 +199,16 @@ def ensure_patched_pck(cfg: dict, force_rebuild: bool = False) -> Path:
     rules_file = SRC_DIR / "buckshot_patch" / "patch_rules.py"
     patcher_file = TOOLS_DIR / "pck_patcher.py"
     exe_file = Path(str(br.get("exe_path", "")))
-    stale = False
+    stale = True
     if pck_path.is_file():
-        pck_mtime = pck_path.stat().st_mtime
-        for dep in (rules_file, patcher_file, exe_file):
-            if dep.is_file() and dep.stat().st_mtime > pck_mtime:
-                stale = True
-                break
-    if force_rebuild or not pck_path.exists() or stale:
+        deps = (Path(sys.executable), exe_file) if FROZEN else (rules_file, patcher_file, exe_file)
+        pck_mtime = pck_path.stat().st_mtime_ns
+        stale = any(dep.is_file() and dep.stat().st_mtime_ns > pck_mtime for dep in deps)
+        if not stale and not force_rebuild:
+            from pck_patcher import standalone_pck_complete
+            stale = not standalone_pck_complete(pck_path)
+    if force_rebuild or stale:
+        print("[Status] patch")
         print(f"[Setup] Building patched Buckshot PCK -> {pck_path} ...")
         text_patchers = {res_path: apply_script_patches for res_path in PATCH_RULES}
         summary = build_patched_pck(Path(br["exe_path"]), pck_path, text_patchers=text_patchers)
@@ -202,32 +219,76 @@ def ensure_patched_pck(cfg: dict, force_rebuild: bool = False) -> Path:
 def ensure_fam_sprites(cfg: dict, force_rebuild: bool = False) -> Path:
     """Auto-extract Femme Soule spritesheets from Game 1 PAK on first launch."""
     fam_dir = ROOT_DIR / "assets" / "fam_dealer"
-    if force_rebuild or not (fam_dir / "fam_idle.png").is_file():
+    from extract_fam_sprites import CLIP_PRESETS, extract_all_fam_sprites
+    from PIL import Image
+
+    def valid_sheet(path: Path) -> bool:
         try:
-            from extract_fam_sprites import extract_all_fam_sprites
-            print(f"[Setup] Extracting Fam spritesheets -> {fam_dir} (first-time setup)...")
-            extract_all_fam_sprites(cfg, out_dir=fam_dir)
-        except Exception as exc:
-            print(f"[Setup] WARN: Could not auto-extract Fam sprites ({exc}).")
+            with Image.open(path) as sheet:
+                if sheet.format != "PNG" or sheet.width != sheet.height or sheet.width % 4:
+                    return False
+                sheet.verify()
+            return True
+        except (OSError, ValueError, SyntaxError):
+            return False
+
+    files = [fam_dir / f"fam_{state}.png" for state in CLIP_PRESETS]
+    if force_rebuild or not all(valid_sheet(path) for path in files):
+        print("[Status] sprites")
+        fam_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=fam_dir) as temp:
+            count = extract_all_fam_sprites(cfg, out_dir=Path(temp), check_cancel=check_cancel)
+            if count != len(files) or not all(valid_sheet(Path(temp) / p.name) for p in files):
+                raise RuntimeError(f"Incomplete Famm sprites ({count}/{len(files)})")
+            check_cancel()
+            for path in files:
+                (Path(temp) / path.name).replace(path)
     return fam_dir
 
 
-def ensure_transition_audio(cfg: dict) -> Path:
-    """Build assets/transition.wav if it does not yet exist."""
+def _audio_ready(path: Path) -> bool:
+    if not path.is_file() or path.stat().st_size <= 44:
+        return False
+    if path.suffix.lower() != ".wav":
+        return True
+    try:
+        with wave.open(str(path), "rb") as audio:
+            if not audio.getnframes():
+                return False
+            audio.setpos(audio.getnframes() - 1)
+            return len(audio.readframes(1)) == audio.getnchannels() * audio.getsampwidth()
+    except (OSError, EOFError, wave.Error):
+        return False
+
+
+def ensure_transition_audio(cfg: dict, force_rebuild: bool = False) -> Path:
+    """Keep the last working transition until the replacement is ready."""
     audio_path = _resolve_root_path(cfg["transition"]["audio_file"])
-    if not audio_path.exists():
+    if not _audio_ready(audio_path) or (force_rebuild and audio_path.suffix.lower() == ".wav"):
         from build_transition_audio import build_transition_wav
+        print("[Status] audio")
         print(f"[Setup] Building transition audio -> {audio_path} ...")
-        build_transition_wav(ROOT_DIR, cfg=cfg)
+        audio_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=audio_path.parent) as temp:
+            settings = dict(cfg["transition"], audio_file=str(Path(temp) / "transition.wav"))
+            sfx = _resolve_root_path(settings["sfx_sources_dir"])
+            if force_rebuild or any(p.is_file() and not _audio_ready(p) for p in sfx.glob("*.wav")):
+                settings["sfx_sources_dir"] = str(Path(temp) / "sfx")
+            built = build_transition_wav(ROOT_DIR, cfg=dict(cfg, transition=settings))
+            if not _audio_ready(built):
+                raise RuntimeError("Incomplete transition audio")
+            built.replace(audio_path)
     return audio_path
 
 
-def close_game1(cfg: dict) -> None:
+def close_game1(cfg: dict, suspended: tuple[list[int], list[int]] | None = None) -> None:
     """Close Drunken Goddess Reflux cleanly."""
     g1 = cfg["games"]["drunken_goddess_reflux"]
     ship_name = g1["process_name"]
     boot_name = Path(g1["launcher_exe"]).name
-    pids = find_pids_by_name(ship_name) + find_pids_by_name(boot_name)
+    pids = list(dict.fromkeys(find_pids_by_name(ship_name) + find_pids_by_name(boot_name)))
+    if suspended is not None:
+        pids = [pid for pid in pids if pid in suspended[0] or pid in suspended[1]]
     if pids:
         print(f"[Orchestrator] Closing Game 1 PIDs: {pids}")
         terminate_pids(pids)
@@ -238,14 +299,19 @@ def suspend_game1(cfg: dict) -> tuple[list[int], list[int]]:
     g1 = cfg["games"]["drunken_goddess_reflux"]
     ship_name = g1["process_name"]
     boot_name = Path(g1["launcher_exe"]).name
-    ship_pids = find_pids_by_name(ship_name)
-    boot_pids = find_pids_by_name(boot_name)
+    ship_pids = newest_pids_first(find_pids_by_name(ship_name))
+    boot_pids = [pid for pid in find_pids_by_name(boot_name) if pid not in ship_pids]
+    if len(ship_pids) != 1 or len(boot_pids) > 1:
+        raise RuntimeError("Expected one running instance of Drunken Goddess Reflux")
     all_pids = ship_pids + boot_pids
-    if all_pids:
-        minimize_windows_for_pids(all_pids)
-        print(f"[Orchestrator] Suspending Game 1 PIDs: {all_pids}")
-        suspend_pids(all_pids)
-    return ship_pids, boot_pids
+    minimize_windows_for_pids(all_pids)
+    print(f"[Orchestrator] Suspending Game 1 PIDs: {all_pids}")
+    suspended = suspend_pids(all_pids)
+    if ship_pids[0] not in suspended:
+        resume_pids(suspended)
+        restore_window_for_pids(all_pids)
+        raise PermissionError("Could not suspend Drunken Goddess Reflux")
+    return ship_pids, [pid for pid in boot_pids if pid in suspended]
 
 
 def resume_game1(ship_pids: list[int], boot_pids: list[int]) -> int | None:
@@ -261,16 +327,15 @@ def resume_game1(ship_pids: list[int], boot_pids: list[int]) -> int | None:
 def close_buckshot(cfg: dict, proc: subprocess.Popen | None = None) -> None:
     """Terminate Buckshot Roulette cleanly behind the opaque overlay."""
     br = cfg["games"]["buckshot_roulette"]
-    pids = list(find_pids_by_name(br["process_name"]))
-    if proc is not None and proc.pid not in pids:
-        pids.append(proc.pid)
+    if proc is None or proc.poll() is not None:
+        return
+    pids = [proc.pid]
+    if IS_LINUX and Path(br["exe_path"]).suffix.lower() == ".exe":
+        # Under Proton proc is the wrapper. The actual game runs in a Wine child.
+        pids += find_pids_by_name(br["process_name"])
     if pids:
         terminate_pids(pids)
-    if proc is not None:
-        try:
-            proc.wait(timeout=3)
-        except Exception:
-            pass
+    proc.wait(timeout=5)
 
 
 def launch_buckshot_process(
@@ -310,29 +375,21 @@ def launch_buckshot_process(
 
     visible_pck = game_visible_path(pck_path, native)
     raw_args = br.get("launch_args")
-    if isinstance(raw_args, list) and raw_args:
-        args = [str(a) for a in raw_args]
-        if "--main-pack" in args:
-            mp_idx = args.index("--main-pack")
-            if mp_idx + 1 < len(args):
-                args[mp_idx + 1] = visible_pck
-            else:
-                args.append(visible_pck)
+    args = [str(a) for a in raw_args] if isinstance(raw_args, list) and raw_args else ["--fullscreen"]
+    split = args.index("--") if "--" in args else len(args)
+    engine_args = [a for a in args[:split] if a != "--blackout-crossover"]
+    user_args = args[split + 1:]
+    if "--main-pack" in engine_args:
+        pos = engine_args.index("--main-pack") + 1
+        if pos < len(engine_args) and not engine_args[pos].startswith("--"):
+            engine_args[pos] = visible_pck
         else:
-            insert_at = args.index("--") if "--" in args else len(args)
-            args[insert_at:insert_at] = ["--main-pack", visible_pck]
-        if "--blackout-crossover" not in args:
-            if "--" not in args:
-                args.append("--")
-            args.append("--blackout-crossover")
+            engine_args.insert(pos, visible_pck)
     else:
-        args = [
-            "--fullscreen",
-            "--main-pack",
-            visible_pck,
-            "--",
-            "--blackout-crossover",
-        ]
+        engine_args.extend(["--main-pack", visible_pck])
+    if "--blackout-crossover" not in user_args:
+        user_args.append("--blackout-crossover")
+    args = [*engine_args, "--", *user_args]
     cmd, env = _game_command(
         cfg,
         exe_path,
@@ -351,49 +408,6 @@ def launch_buckshot(cfg: dict, pck_path: Path, result_file: Path | None = None) 
     return launch_buckshot_process(cfg, pck_path, result_file=result_file).pid
 
 
-def _apply_ue5_language_ini(cfg: dict, lang: str) -> None:
-    """Write [Internationalization] Culture=<lang> in UE5 GameUserSettings.ini if present."""
-    if lang not in ("ru", "en"):
-        return
-    saved_raw = cfg.get("games", {}).get("drunken_goddess_reflux", {}).get("local_appdata_saved", "")
-    if not saved_raw or str(saved_raw).lower() == "auto":
-        return
-    ini_path = Path(saved_raw) / "Config" / "Windows" / "GameUserSettings.ini"
-    try:
-        ini_path.parent.mkdir(parents=True, exist_ok=True)
-        text = ini_path.read_text(encoding="utf-8", errors="ignore") if ini_path.is_file() else ""
-        lines = text.splitlines()
-        out_lines: list[str] = []
-        in_sec = False
-        sec_found = False
-        key_written = False
-        for line in lines:
-            stripped = line.strip()
-            if stripped.startswith("[") and stripped.endswith("]"):
-                if in_sec and not key_written:
-                    out_lines.append(f"Culture={lang}")
-                    key_written = True
-                in_sec = stripped.lower() == "[internationalization]"
-                if in_sec:
-                    sec_found = True
-                out_lines.append(line)
-            elif in_sec and stripped.lower().startswith("culture="):
-                out_lines.append(f"Culture={lang}")
-                key_written = True
-            else:
-                out_lines.append(line)
-        if not sec_found:
-            if out_lines and out_lines[-1].strip() != "":
-                out_lines.append("")
-            out_lines.append("[Internationalization]")
-            out_lines.append(f"Culture={lang}")
-        elif in_sec and not key_written:
-            out_lines.append(f"Culture={lang}")
-        ini_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-    except OSError:
-        pass
-
-
 def start_game1(cfg: dict) -> int:
     """Launch Drunken Goddess Reflux with the selected language and return its launcher PID."""
     g1 = cfg["games"]["drunken_goddess_reflux"]
@@ -405,12 +419,12 @@ def start_game1(cfg: dict) -> int:
         game_exe = shipping_exe
     elif not launcher_exe.is_file() and shipping_exe.is_file():
         game_exe = shipping_exe
-    if not game_exe.exists():
+    if not game_exe.is_file():
         raise FileNotFoundError(f"Game 1 launcher not found: {game_exe}")
     args: list[str] = []
     lang = str(cfg.get("language", "")).strip().lower()
     if lang in ("ru", "en"):
-        _apply_ue5_language_ini(cfg, lang)
+        # Select the language for this session without rewriting the player's INI.
         args.append(f"-culture={lang}")
     cmd, env = _game_command(cfg, game_exe, args, g1.get("steam_appid", 4150720))
     print(f"[Orchestrator] Starting Drunken Goddess Reflux: {cmd}")
@@ -498,6 +512,8 @@ def run_crossover_transition(
     include_primary = (not target_indices) and (g1_rect is None or has_explicit_fullscreen)
 
     def on_blackout() -> int | None:
+        if find_pids_by_name(br["process_name"]):
+            raise RuntimeError("Buckshot Roulette is already running")
         if handle_game1:
             if suspend_mode:
                 suspended_holder[0] = suspend_game1(cfg)
@@ -507,19 +523,30 @@ def run_crossover_transition(
         launched.append(proc)
         return proc.pid
 
-    run_transition_overlay(
-        audio_file=audio_path,
-        bg_hex=tr.get("overlay_color", "#000000"),
-        fade_in_ms=fade_in_ms_override if fade_in_ms_override is not None else int(tr.get("fade_in_ms", 250)),
-        hold_min_ms=int(tr.get("hold_min_ms", 2500)),
-        fade_out_ms=int(tr.get("fade_out_ms", 900)),
-        max_wait_ms=int(tr.get("max_wait_second_game_ms", 15000)),
-        on_blackout_reached=on_blackout,
-        target_window_title="Buckshot",
-        target_monitor_rects=target_rects,
-        target_screen_indices=target_indices,
-        include_primary_screen=include_primary,
-    )
+    try:
+        run_transition_overlay(
+            audio_file=audio_path,
+            bg_hex=tr.get("overlay_color", "#000000"),
+            fade_in_ms=fade_in_ms_override if fade_in_ms_override is not None else int(tr.get("fade_in_ms", 250)),
+            hold_min_ms=int(tr.get("hold_min_ms", 2500)),
+            fade_out_ms=int(tr.get("fade_out_ms", 900)),
+            max_wait_ms=int(tr.get("max_wait_second_game_ms", 15000)),
+            on_blackout_reached=on_blackout,
+            target_window_title="Buckshot",
+            target_monitor_rects=target_rects,
+            target_screen_indices=target_indices,
+            include_primary_screen=include_primary,
+            check_cancel=check_cancel,
+        )
+    except BaseException:
+        ship_pids, boot_pids = suspended_holder[0]
+        try:
+            if launched:
+                close_buckshot(cfg, launched[0])
+        finally:
+            if ship_pids or boot_pids:
+                resume_game1(ship_pids, boot_pids)
+        raise
     return (launched[0] if launched else None), suspended_holder[0], g1_rect
 
 
@@ -533,13 +560,17 @@ def wait_for_buckshot_result(
         return _read_and_clear_result(result_file)
 
     while buckshot_proc.poll() is None:
+        check_cancel()
         if result_file.exists():
             try:
                 text = result_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
             except OSError:
                 text = ""
             if text in ("win", "lose"):
-                _read_and_clear_result(result_file)
+                try:
+                    result_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 return text
         time.sleep(poll_s)
 
@@ -691,11 +722,12 @@ def run_return_to_game1_transition(
         max_wait_ms=max_wait,
         on_blackout_reached=on_blackout_action,
         target_window_title="",
-        target_pid_getter=lambda: (find_pids_by_name(ship_name) or [None])[0],
+        target_pid_getter=lambda: (newest_pids_first(find_pids_by_name(ship_name)) or [None])[0],
         require_non_minimized=True,
         ready_check=ready_check,
         target_monitor_rects=target_rects,
         include_primary_screen=(not target_rects),
+        check_cancel=check_cancel,
     )
 
 
@@ -704,11 +736,12 @@ def _read_and_clear_result(result_file: Path) -> str:
         return ""
     try:
         text = result_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
-    finally:
-        try:
-            result_file.unlink()
-        except OSError:
-            pass
+    except FileNotFoundError:
+        return ""
+    try:
+        result_file.unlink(missing_ok=True)
+    except OSError:
+        pass
     return text if text in ("win", "lose") else ""
 
 
@@ -727,26 +760,73 @@ def main() -> None:
     parser.add_argument("--attach", action="store_true", help="Attach to already-running Game 1 instead of launching it")
     parser.add_argument("--monitor-only", action="store_true", help="Print live alcohol/busted values without triggering")
     parser.add_argument("--test-transition", action="store_true", help="Skip Game 1 and test overlay + audio + Buckshot directly")
-    parser.add_argument("--no-loop", action="store_true", help="Exit after one Buckshot roulette round instead of looping back")
+    parser.add_argument("--no-loop", action="store_true", help="Stop monitoring after the first return")
+    parser.add_argument("--gui", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
+    if args.gui:
+        threading.Thread(target=_watch_parent, daemon=True).start()
+    lock = QLockFile(str(ROOT_DIR / ".blackout.lock"))
+    lock.setStaleLockTime(0)
+    try:
+        if not lock.tryLock(0):
+            if lock.error() == QLockFile.LockError.LockFailedError:
+                raise RuntimeError("Blackout Roulette is already running")
+            raise PermissionError(f"Cannot write to {ROOT_DIR}")
+        _run(args)
+    except LaunchCancelled:
+        print("[Status] stopped")
+    except Exception as exc:
+        print(f"[ERROR] {type(exc).__name__}: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    finally:
+        if lock.isLocked():
+            lock.unlock()
+
+
+def _run(args: argparse.Namespace) -> None:
     cfg_path = Path(args.config)
     cfg = load_config(cfg_path)
-    _prompt_missing_game_paths(cfg, cfg_path, need_game1=not args.test_transition)
-    pck_path = ensure_patched_pck(cfg, force_rebuild=args.rebuild_pck)
-    ensure_fam_sprites(cfg, force_rebuild=args.rebuild_sprites)
-    audio_path = ensure_transition_audio(cfg)
+    need_game1 = not args.test_transition or args.rebuild_only
+    need_game2 = not args.monitor_only or args.test_transition or args.rebuild_only
+    if not args.gui:
+        _prompt_missing_game_paths(cfg, cfg_path, need_game1, need_game2)
+    g1 = cfg["games"]["drunken_goddess_reflux"]
+    br = cfg["games"]["buckshot_roulette"]
+    if need_game1 and not game_binary_valid(Path(g1["launcher_exe"]), 1):
+        raise FileNotFoundError("Drunken Goddess Reflux")
+    if need_game2 and not game_binary_valid(Path(br["exe_path"]), 2):
+        raise FileNotFoundError("Buckshot Roulette")
+    check_cancel()
+    if need_game2:
+        if find_pids_by_name(br["process_name"]):
+            raise RuntimeError("Buckshot Roulette is already running")
+        pck_path = ensure_patched_pck(cfg, force_rebuild=args.rebuild_pck or args.rebuild_only)
+        check_cancel()
+        if need_game1 or game_binary_valid(Path(g1["launcher_exe"]), 1):
+            ensure_fam_sprites(cfg, force_rebuild=args.rebuild_sprites or args.rebuild_only)
+        check_cancel()
+        audio_path = ensure_transition_audio(cfg, force_rebuild=args.rebuild_only)
+        check_cancel()
 
     if args.rebuild_only:
         print("[Setup] Rebuild complete.")
         return
 
     if args.test_transition:
-        run_crossover_transition(cfg, pck_path, audio_path, result_file=None, handle_game1=False)
+        print("[Status] table")
+        proc, _, _ = run_crossover_transition(cfg, pck_path, audio_path, result_file=None, handle_game1=False)
+        if args.gui and proc is not None:
+            try:
+                while proc.poll() is None:
+                    check_cancel()
+                    time.sleep(0.1)
+                if proc.returncode:
+                    raise RuntimeError(f"Buckshot Roulette exited with code {proc.returncode}")
+            finally:
+                close_buckshot(cfg, proc)
         return
 
-    g1 = cfg["games"]["drunken_goddess_reflux"]
-    br = cfg["games"]["buckshot_roulette"]
     tr = cfg["transition"]
     ship_name = g1["process_name"]
     result_file = _resolve_root_path(br.get("result_file", "mods/blackout_result.txt"))
@@ -754,18 +834,24 @@ def main() -> None:
     loop_enabled = bool(tr.get("loop_on_return", True)) and not args.no_loop
 
     def _on_player_armed() -> None:
+        nonlocal backup_ready
         if not backup_enabled or not backup_targets:
             return
         counts = backup_saves(backup_dir, backup_targets)
+        backup_ready = has_backup(backup_dir, backup_targets)
         print(f"[Save] Pre-bust backup saved -> {backup_dir} ({counts})")
 
     suspended_ship: list[int] = []
     suspended_boot: list[int] = []
     suppressed_comps: set[int] = set()
     round_idx = 0
+    buckshot_proc = None
 
     try:
         while True:
+            check_cancel()
+            backup_ready = False
+            print("[Status] listening")
             if round_idx == 0 and not args.attach and not find_pids_by_name(ship_name):
                 start_game1(cfg)
 
@@ -786,10 +872,13 @@ def main() -> None:
                 on_armed=_on_player_armed,
                 suppressed_comp_addrs=suppressed_comps,
                 monitor_only=args.monitor_only,
+                check_cancel=check_cancel,
             )
-            if snap is None:
+            if snap is None or args.monitor_only:
                 break
 
+            check_cancel()
+            print("[Status] table")
             buckshot_proc, (suspended_ship, suspended_boot), g1_rect = run_crossover_transition(
                 cfg,
                 pck_path,
@@ -800,14 +889,20 @@ def main() -> None:
             )
 
             outcome = wait_for_buckshot_result(buckshot_proc, result_file)
+            check_cancel()
             if not outcome:
                 print("[Orchestrator] Buckshot exited without match result; stopping crossover loop.")
                 if suspended_ship or suspended_boot:
                     resume_game1(suspended_ship, suspended_boot)
                     suspended_ship, suspended_boot = [], []
+                if buckshot_proc and buckshot_proc.returncode:
+                    raise RuntimeError(f"Buckshot Roulette exited with code {buckshot_proc.returncode}")
                 break
 
+            print("[Status] returning")
             print(f"[Orchestrator] Buckshot match finished with outcome='{outcome}'.")
+            if outcome == "win" and backup_ready and not has_backup(backup_dir, backup_targets):
+                raise RuntimeError("Save backup is missing or incomplete. Live saves were left untouched.")
             if outcome == "lose" and (suspended_ship or suspended_boot):
                 # Player lost at Fam's table: suppress re-trigger on this component until a fresh healthy round starts
                 suppressed_comps = {snap.obj_addr}
@@ -835,12 +930,15 @@ def main() -> None:
                 def _return_on_win() -> int | None:
                     nonlocal suspended_ship, suspended_boot
                     close_buckshot(cfg, buckshot_proc)
-                    close_game1(cfg)
-                    suspended_ship, suspended_boot = [], []
-                    deadline = time.monotonic() + 2.0
+                    if suspended_ship or suspended_boot:
+                        close_game1(cfg, (suspended_ship, suspended_boot))
+                    deadline = time.monotonic() + 5.0
                     while find_pids_by_name(ship_name) and time.monotonic() < deadline:
                         time.sleep(0.05)
-                    if outcome == "win" and backup_enabled and backup_targets and has_backup(backup_dir, backup_targets):
+                    if find_pids_by_name(ship_name):
+                        raise RuntimeError("Game 1 is still running. Saves were not overwritten.")
+                    suspended_ship, suspended_boot = [], []
+                    if outcome == "win" and backup_ready:
                         restored = restore_saves(backup_dir, backup_targets)
                         print(f"[Save] Restored pre-bust Game 1 save on win ({restored}).")
                     else:
@@ -868,12 +966,13 @@ def main() -> None:
             if not loop_enabled:
                 break
             round_idx += 1
-    except (PermissionError, TimeoutError, FileNotFoundError, RuntimeError) as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
-        raise SystemExit(1) from exc
     finally:
-        if suspended_ship or suspended_boot:
-            resume_game1(suspended_ship, suspended_boot)
+        try:
+            if buckshot_proc is not None and buckshot_proc.poll() is None:
+                close_buckshot(cfg, buckshot_proc)
+        finally:
+            if suspended_ship or suspended_boot:
+                resume_game1(suspended_ship, suspended_boot)
 
 
 if __name__ == "__main__":

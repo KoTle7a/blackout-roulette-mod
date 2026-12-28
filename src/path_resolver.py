@@ -16,6 +16,23 @@ except ImportError:
 IS_WINDOWS = sys.platform.startswith("win")
 IS_LINUX = sys.platform.startswith("linux")
 
+G1_LAUNCHER = "PUKEY_GODDESS_SHOT_TRICK.exe"
+G1_SHIPPING = "PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe"
+G2_WINDOWS = "Buckshot Roulette.exe"
+G2_LINUX = "Buckshot Roulette.x86_64"
+
+
+def game_binary_valid(path: Path, game: int) -> bool:
+    names = (G1_LAUNCHER, G1_SHIPPING) if game == 1 else (
+        (G2_LINUX, G2_WINDOWS) if IS_LINUX else (G2_WINDOWS,)
+    )
+    return path.name.casefold() in {name.casefold() for name in names} and path.is_file()
+
+
+def shipping_for(launcher: Path) -> Path:
+    shipping = launcher.parent / "PUKEY_GODDESS_SHOT_TRICK" / "Binaries" / "Win64" / G1_SHIPPING
+    return shipping if shipping.is_file() else launcher
+
 
 def _is_unset_or_missing(raw: str | None, expect_dir: bool = False) -> bool:
     if not raw:
@@ -24,7 +41,7 @@ def _is_unset_or_missing(raw: str | None, expect_dir: bool = False) -> bool:
     if not s or s.lower() == "auto":
         return True
     p = Path(s)
-    return not (p.is_dir() if expect_dir else p.exists())
+    return not (p.is_dir() if expect_dir else p.is_file())
 
 
 def _linux_steam_roots() -> list[Path]:
@@ -183,7 +200,6 @@ def find_buckshot_exe() -> Path | None:
         rel_candidates = (
             Path("steamapps/common/Buckshot Roulette/Buckshot Roulette_windows/Buckshot Roulette.exe"),
             Path("steamapps/common/Buckshot Roulette/Buckshot Roulette.exe"),
-            Path("steamapps/common/Buckshot Roulette/Buckshot Roulette_linux/Buckshot Roulette.x86_64"),
         )
     else:
         rel_candidates = (
@@ -192,8 +208,9 @@ def find_buckshot_exe() -> Path | None:
             Path("steamapps/common/Buckshot Roulette/Buckshot Roulette_windows/Buckshot Roulette.exe"),
             Path("steamapps/common/Buckshot Roulette/Buckshot Roulette.exe"),
         )
-    for lib in get_steam_library_dirs():
-        for rel in rel_candidates:
+    libraries = get_steam_library_dirs()
+    for rel in rel_candidates:
+        for lib in libraries:
             cand = lib / rel
             if cand.is_file():
                 return cand
@@ -292,6 +309,11 @@ def find_proton_path(cfg: dict | None = None) -> Path | None:
 
 def find_ffmpeg_exe() -> Path | None:
     """Locate ffmpeg executable via PATH or imageio_ffmpeg package."""
+    if getattr(sys, "frozen", False):
+        binaries = Path(sys._MEIPASS) / "imageio_ffmpeg" / "binaries"
+        bundled = next(binaries.glob("ffmpeg-*.exe"), None)
+        if bundled:
+            return bundled
     which = shutil.which("ffmpeg")
     if which:
         return Path(which)
@@ -342,7 +364,7 @@ def _linux_g1_appdata(appid: int | str, rel: str, fallback: Path) -> Path:
     return _first_existing_or_default(candidates, fallback)
 
 
-def resolve_runtime_paths(cfg: dict, root_dir: Path) -> dict:
+def resolve_runtime_paths(cfg: dict, root_dir: Path, *, discover_tools: bool = True) -> dict:
     """Fill missing or foreign-PC paths in cfg using Steam/AppData/PATH discovery."""
     _normalize_config_paths(cfg)
     g1 = cfg.setdefault("games", {}).setdefault("drunken_goddess_reflux", {})
@@ -351,12 +373,15 @@ def resolve_runtime_paths(cfg: dict, root_dir: Path) -> dict:
     g1_appid = str(g1.get("steam_appid", 4150720))
     br_appid = str(br.get("steam_appid", 2835570))
 
-    if _is_unset_or_missing(g1.get("launcher_exe")) or _is_unset_or_missing(g1.get("shipping_exe")):
+    if _is_unset_or_missing(g1.get("launcher_exe")):
         launcher, shipping = find_drunken_goddess_paths(root_dir)
-        if launcher is not None and _is_unset_or_missing(g1.get("launcher_exe")):
+        if launcher is not None:
             g1["launcher_exe"] = str(launcher)
-        if shipping is not None and _is_unset_or_missing(g1.get("shipping_exe")):
             g1["shipping_exe"] = str(shipping)
+        elif not _is_unset_or_missing(g1.get("shipping_exe")):
+            g1["launcher_exe"] = g1["shipping_exe"]
+    elif _is_unset_or_missing(g1.get("shipping_exe")):
+        g1["shipping_exe"] = str(shipping_for(Path(g1["launcher_exe"])))
 
     if _is_unset_or_missing(br.get("exe_path")):
         b_exe = find_buckshot_exe()
@@ -384,14 +409,11 @@ def resolve_runtime_paths(cfg: dict, root_dir: Path) -> dict:
     if _is_unset_or_missing(g1.get("usna_appdata"), expect_dir=True):
         g1["usna_appdata"] = str(g1_roaming)
 
+    native_linux = IS_LINUX and str(br.get("exe_path", "")).lower().endswith(".x86_64")
     if IS_LINUX:
-        br_exe = str(br.get("exe_path", ""))
-        native_linux = br_exe.lower().endswith(".x86_64")
         if native_linux:
             xdg_data = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
             br_default_user_dir = xdg_data / "godot" / "app_userdata" / "Buckshot Roulette"
-            if str(br.get("process_name", "")).strip() in ("", "auto", "Buckshot Roulette.exe"):
-                br["process_name"] = Path(br_exe).name
         else:
             br_default_user_dir = _linux_g1_appdata(
                 br_appid,
@@ -401,8 +423,14 @@ def resolve_runtime_paths(cfg: dict, root_dir: Path) -> dict:
     else:
         br_default_user_dir = roaming_appdata / "Godot" / "app_userdata" / "Buckshot Roulette"
 
+    if br.get("process_name", "") in ("", "auto", G2_WINDOWS, G2_LINUX):
+        br["process_name"] = G2_LINUX if native_linux else G2_WINDOWS
+
     if _is_unset_or_missing(br.get("user_data_dir"), expect_dir=True):
         br["user_data_dir"] = str(br_default_user_dir)
+
+    if not discover_tools:
+        return cfg
 
     if IS_LINUX and _is_unset_or_missing(tools.get("proton_path")):
         proton = find_proton_path(cfg)

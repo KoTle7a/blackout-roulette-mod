@@ -158,6 +158,7 @@ def extract_transition_sfx(exe_path: Path, sfx_dir: Path, ffmpeg_exe: str | Path
                 [str(ffmpeg_exe), "-y", "-hide_banner", "-loglevel", "error", "-i", str(ogg_out), str(wav_out)],
                 capture_output=True,
                 text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if proc.returncode != 0:
                 raise RuntimeError(f"ffmpeg failed on {name}: {proc.stderr}")

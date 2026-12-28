@@ -15,6 +15,8 @@ config.json
 
 # Generated / extracted copyrighted game assets (built locally on user's PC)
 mods/*.pck
+mods/*.pck.*.tmp
+.blackout.lock
 mods/*.txt
 mods/*.log
 mods/backup_pre_bust/
